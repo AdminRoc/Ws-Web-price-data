@@ -1,17 +1,17 @@
 {
-  "data_revision": "48043068225",
+  "data_revision": "48088349318",
   "files": {
     "meta/item-averages.json": {
-      "bytes": 486108,
-      "sha256": "db916b07dbf387748ade9161d9b77e3b8ec39ee12869a3dfaced2f4fd20f1667"
+      "bytes": 490633,
+      "sha256": "7260096c5e2c1ebcf0b29b3003ad6ae48aed976934b8fc801f3e6f45e244dc12"
     },
     "meta/items.json": {
       "bytes": 998093,
-      "sha256": "c8f5aee0d7fea56d459a6e8c820c6fdf2aba90ddc239b16acb0265dfd71c29fa"
+      "sha256": "0d87d66939f95967441506a8f065a5207192fab9b43fe172cbef4af0dcfa8408"
     },
     "meta/latest.json": {
       "bytes": 461,
-      "sha256": "95af291096c90036623bba07052cfbad6927fd15c019189a395c9cbeafc65a9b"
+      "sha256": "4a5563c4559fd5177ce75d25cac8330bd13a03f903cde43cdb8c8421dbac7662"
     },
     "meta/model-config.json": {
       "bytes": 292,
@@ -22,33 +22,33 @@
       "sha256": "aae5c64d744bafb813e141fb54fcd96d92e6762bc1dbe1d1a3dc1b2831863beb"
     },
     "snapshots/2026-12-08.json": {
-      "bytes": 486070,
-      "sha256": "28615d54835ea1957b36ec49c9820c17151d7bf930f933aca49825c83cd814c6"
+      "bytes": 970558,
+      "sha256": "3e2abec1fe0959629de5fc60111d7f9f2ca7c6ca25ee05bf22ec95f74a900d1b"
     },
     "table/latest.json": {
-      "bytes": 4409641,
-      "sha256": "c418eda9aeb2fcf714d6bdc358dec61fa5dca59173be466376c99a500708b993"
+      "bytes": 4384820,
+      "sha256": "a81a096a0a14386edd5edb73c452b7f4bcb1ed6992815a3c629ea77b6ec97f61"
     }
   },
-  "generated": "2026-12-08T11:09:53Z",
+  "generated": "2026-12-08T15:25:24Z",
   "indexes": {
     "daily": {
       "bytes": 12580,
       "file_count": 107,
       "path": "release/daily-index.json",
-      "sha256": "5f16d6567621535429d0926b8791f09f43667385855c454eba1228dd3f9b418c"
+      "sha256": "9bc9a99ba6e94a1825d51e5a13c71a597d24e018230b5df34a8014f2e399e574"
     },
     "series": {
       "bytes": 475769,
       "file_count": 3894,
       "path": "release/series-index.json",
-      "sha256": "36ff45863724607365c2cdd40833cd429e3723e009ef3fee02fb42a9c9b20cff"
+      "sha256": "9609491a50370238c454ae840439598fdae506392cc7b18a8d11a23addc520ed"
     },
     "snapshots": {
       "bytes": 1036,
       "file_count": 8,
       "path": "release/snapshots-index.json",
-      "sha256": "712eae102fcb8c9b69595a436b68f099e2e87801425836497b0fd57179678719"
+      "sha256": "fd54a52acbe2966f6872067861fee5dc67d76897e306c96975811e08a6ce1813"
     }
   },
   "repository": "AdminRoc/Ws-Web-price-data",
