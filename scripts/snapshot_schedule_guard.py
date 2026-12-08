@@ -107,6 +107,12 @@ def latest_fully_published_run(repository: str, api_url: str, token: str) -> dic
 
 
 def main() -> int:
+    # GitHub recorded this run as queued without creating any jobs. Fence it
+    # before the manual dispatch bypass in case GitHub starts it later.
+    if os.environ.get("GITHUB_RUN_ID") == "47899833251":
+        print("run_capture=false (quarantined GitHub Actions run 47899833251)")
+        return write_output(False)
+
     event_name = os.environ.get("EVENT_NAME", "")
     fallback_input = os.environ.get("CF_SCHEDULE_FALLBACK", "false")
     fallback_enabled = fallback_input.strip().lower() == "true"
