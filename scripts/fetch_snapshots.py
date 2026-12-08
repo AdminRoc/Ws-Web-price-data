@@ -148,10 +148,6 @@ def _utc_now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _cn_date():
-    return datetime.now(TZ_CN).strftime("%Y-%m-%d")
-
-
 def load_json(path, default=None):
     # 迁移期间兼容旧密文；正常生产只写明文。
     try:
@@ -475,8 +471,9 @@ async def main():
         counts = apply_history_rekeys(DATA_DIR, renames, {item['slug']: item for item in items})
         print('历史 slug 安全迁移完成：' + ', '.join(f'{kind}={count}' for kind, count in counts.items()), flush=True)
 
-    date = _cn_date()
-    generated = _utc_now_iso()
+    captured_at = datetime.now(timezone.utc)
+    date = captured_at.astimezone(TZ_CN).date().isoformat()
+    generated = captured_at.strftime("%Y-%m-%dT%H:%M:%SZ")
     batch_items = {}
     for it in items:
         slug = it["slug"]

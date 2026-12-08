@@ -27,7 +27,7 @@ import math
 import os
 import statistics
 import sys
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 DATA_REVISION = os.environ.get("DATA_REVISION", "")
@@ -60,10 +60,6 @@ def _utc_now_iso():
 
 def _cn_date(dt=None):
     return (dt or datetime.now(TZ_CN)).strftime("%Y-%m-%d")
-
-
-def _cn_date_days_ago(n):
-    return (datetime.now(TZ_CN) - timedelta(days=n)).strftime("%Y-%m-%d")
 
 
 def _r2(x):
@@ -336,7 +332,7 @@ def _ma_set(vals, today_entry, today_chg):
     }
 
 
-def build_table_bundle(items_meta):
+def build_table_bundle(items_meta, today):
     """重建 data/table/latest.json:全物品多窗口均价/波幅/环比 + 短长期预测。
     可分级物品(maxRank>0)额外输出 rank_mas:{'0':{...},'max':{...}} 等级专属统计,
     供前端把搜索结果拆分为 0级/满级 两个对象。"""
@@ -363,9 +359,7 @@ def build_table_bundle(items_meta):
                 series_max_by_slug.setdefault(slug, []).append((date, e["avg_max"]["avg"]))
 
     # 今日快照 → 临时当日均价(含等级)
-    today = _cn_date()
     snap_today = load_json(os.path.join(SNAPSHOTS_DIR, f"{today}.json"))
-    snapshot_generation = None
     today_series = {}
     today_zero = {}
     today_max = {}
@@ -463,12 +457,12 @@ def build_table_bundle(items_meta):
 
 
 # ── 5. 元数据 ──────────────────────────────────────────────────────────
-def build_meta(bundle, daily_files, items_meta):
-    today = _cn_date()
+def build_meta(bundle, daily_files, items_meta, today):
     daily_dates = sorted(f[:-5] for f in daily_files if f.endswith(".json"))
     snap_today = load_json(os.path.join(SNAPSHOTS_DIR, f"{today}.json"))
     last_snapshot = None
     batches_today = 0
+    snapshot_generation = None
     if snap_today:
         with open(os.path.join(SNAPSHOTS_DIR, f"{today}.json"), "rb") as snapshot_file:
             snapshot_generation = hashlib.sha256(snapshot_file.read()).hexdigest()
@@ -499,17 +493,17 @@ def build_meta(bundle, daily_files, items_meta):
 
 
 # ── 6. 保留清理 ────────────────────────────────────────────────────────
-def cleanup():
-    today = _cn_date()
+def cleanup(today):
+    day = date.fromisoformat(today)
     removed = 0
     if os.path.isdir(SNAPSHOTS_DIR):
-        cutoff = _cn_date_days_ago(SNAPSHOT_RETENTION_DAYS)
+        cutoff = (day - timedelta(days=SNAPSHOT_RETENTION_DAYS)).isoformat()
         for f in os.listdir(SNAPSHOTS_DIR):
             if f.endswith(".json") and f[:-5] < cutoff:
                 os.remove(os.path.join(SNAPSHOTS_DIR, f))
                 removed += 1
     if os.path.isdir(DAILY_DIR):
-        cutoff = _cn_date_days_ago(DAILY_RETENTION_DAYS)
+        cutoff = (day - timedelta(days=DAILY_RETENTION_DAYS)).isoformat()
         for f in os.listdir(DAILY_DIR):
             if f.endswith(".json") and f[:-5] < cutoff:
                 os.remove(os.path.join(DAILY_DIR, f))
@@ -526,27 +520,38 @@ def main():
     parser.add_argument("--force", action="store_true", help="强制重算昨日日均价")
     args = parser.parse_args()
 
-    items_meta = (load_json(ITEMS_IN) or {}).get("items") or {}
     today = _cn_date()
+    if DATA_REVISION:
+        # The fetch may have written just before Beijing midnight. Only use a
+        # snapshot written by this run, and use its day throughout aggregation.
+        previous_day = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+        for candidate in (today, previous_day):
+            snapshot = load_json(os.path.join(SNAPSHOTS_DIR, f"{candidate}.json"))
+            if snapshot and snapshot.get("date") == candidate and snapshot.get("data_revision") == DATA_REVISION:
+                today = candidate
+                break
+        else:
+            raise ValueError("No snapshot for this run in either of the two latest Beijing days")
 
+    items_meta = (load_json(ITEMS_IN) or {}).get("items") or {}
     daily_files = []
     if os.path.isdir(DAILY_DIR):
         daily_files = sorted(f for f in os.listdir(DAILY_DIR) if f.endswith(".json"))
 
     if not args.refresh_bundle:
         # 昨日 = 今日 UTC+8 减 1 天(时间戳可能跨 0 点,按 UTC+8 归属日聚合)
-        yesterday = (datetime.now(TZ_CN) - timedelta(days=1)).strftime("%Y-%m-%d")
+        yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
         print(f"== 日均价聚合(目标日 {yesterday},今日 {today}) ==", flush=True)
         aggregate_daily(yesterday, force=args.force)
         # 即使 daily 已在上次中断后存在，也要补齐可能漏写的 series。
         append_series(yesterday, items_meta)
-        cleanup()
+        cleanup(today)
         if os.path.isdir(DAILY_DIR):
             daily_files = sorted(f for f in os.listdir(DAILY_DIR) if f.endswith(".json"))
 
     print("== 重建表格 bundle ==", flush=True)
-    bundle = build_table_bundle(items_meta)
-    build_meta(bundle, daily_files, items_meta)
+    bundle = build_table_bundle(items_meta, today)
+    build_meta(bundle, daily_files, items_meta, today)
     print("完成", flush=True)
 
 
