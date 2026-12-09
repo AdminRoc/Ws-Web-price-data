@@ -4,8 +4,12 @@
 The map is an immutable Price-data release artifact. Partial/failed captures do
 not replace the previous map and do not block publication of accumulated data.
 """
+import argparse
 import json
-from datetime import datetime, timezone
+import os
+import re
+import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -13,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 OUTPUT = DATA / "meta" / "item-averages.json"
 STALE_FALLBACK_HOURS = 8
+TZ_CN = timezone(timedelta(hours=8))
 
 
 def read_json(path):
@@ -84,6 +89,93 @@ def expected_live_items(items_doc):
     return live
 
 
+def complete_rows(batch, live):
+    rows = batch.get("items")
+    if not isinstance(rows, dict) or rows.keys() != live.keys():
+        return None
+    counts = {"planned_items": len(live), "captured_items": len(live), "error_items": 0}
+    if any(type(batch.get(key)) is not int or batch[key] != value for key, value in counts.items()):
+        return None
+    if not all(validate_row(slug, rows[slug], rank) for slug, rank in live.items()):
+        return None
+    return rows
+
+
+def read_pinned_json(revision, path):
+    # Resolve relative to this checkout, never the caller's working directory.
+    raw = subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", str(ROOT), "show", f"{revision}:data/{path}"],
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+    return json.loads(raw)
+
+
+def live_identities(document, live):
+    if (not isinstance(document, dict) or document.get("schema_version") != 1 or
+            document.get("source") != "warframe.market/v2/items"):
+        raise ValueError("invalid WM identity sidecar")
+    ids = document.get("items")
+    if (not isinstance(ids, dict) or ids.keys() != live.keys() or
+            any(not isinstance(value, str) or not value.strip() for value in ids.values()) or
+            len(set(ids.values())) != len(ids)):
+        raise ValueError("WM identity sidecar does not match the live catalog")
+    return ids
+
+
+def previous_additive_history(revision, items_doc, live, captured_at):
+    """Use only the prior pinned raw capture across a proven additive catalog change."""
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        return None
+
+    try:
+        previous_items = read_pinned_json(revision, "meta/items.json")
+        previous_live = expected_live_items(previous_items)
+        if not previous_live.keys() < live.keys() or any(
+            previous_items["items"][slug].get("maxRank") != rank or
+            items_doc["items"][slug].get("maxRank") != rank
+            for slug, rank in previous_live.items()
+        ):
+            return None
+
+        latest = read_pinned_json(revision, "meta/latest.json")
+        if not isinstance(latest, dict):
+            return None
+        day = latest.get("today")
+        data_revision = latest.get("data_revision")
+        previous_time = parse_time(latest.get("last_snapshot"))
+        if (previous_time is None or day != previous_time.astimezone(TZ_CN).date().isoformat() or
+                not isinstance(data_revision, str) or not data_revision or
+                data_revision != previous_items.get("data_revision")):
+            return None
+        if not timedelta(0) < captured_at - previous_time <= timedelta(hours=STALE_FALLBACK_HOURS):
+            return None
+
+        old_ids = live_identities(read_pinned_json(revision, "meta/wm-identities.json"), previous_live)
+        new_ids = live_identities(read_json(DATA / "meta" / "wm-identities.json"), live)
+        if any(new_ids[slug] != stable_id for slug, stable_id in old_ids.items()):
+            return None
+
+        snapshot = read_pinned_json(revision, f"snapshots/{day}.json")
+        if (not isinstance(snapshot, dict) or snapshot.get("date") != day or
+                snapshot.get("data_revision") != data_revision or
+                not isinstance(snapshot.get("batches"), list)):
+            return None
+        matches = [batch for batch in snapshot["batches"]
+                   if isinstance(batch, dict) and parse_time(batch.get("time")) == previous_time]
+        rows = complete_rows(matches[0], previous_live) if len(matches) == 1 else None
+        if rows is None or any(
+            "stale" in metric or "stale_capture_at" in metric
+            for row in rows.values() for metric in (row, row.get("avg_zero"), row.get("avg_max"))
+            if isinstance(metric, dict)
+        ):
+            return None
+        return previous_time, rows
+    except (OSError, subprocess.CalledProcessError, ValueError, OverflowError):
+        print("Previous Price dataset could not be verified; keeping existing fallback behavior.")
+        return None
+
+
 def complete_candidates(live, latest):
     snapshots = DATA / "snapshots"
     latest_time = parse_time(latest.get("last_snapshot"))
@@ -99,24 +191,15 @@ def complete_candidates(live, latest):
             captured_at = parse_time(batch.get("time"))
             if captured_at is None or (latest_time is not None and captured_at > latest_time):
                 continue
-            rows = batch.get("items")
-            if not isinstance(rows, dict):
-                continue
-            if (batch.get("planned_items") != len(live) or
-                    batch.get("captured_items") != len(live) or
-                    batch.get("error_items") != 0 or len(rows) != len(live) or
-                    set(rows) != set(live)):
-                continue
-            if not all(validate_row(slug, rows[slug], live[slug]) for slug in live):
-                continue
-            candidates.append((captured_at, path, batch, rows, snapshot))
+            rows = complete_rows(batch, live)
+            if rows is not None:
+                candidates.append((captured_at, path, batch, rows, snapshot))
     return sorted(candidates, key=lambda item: item[0])
 
 
-def carry_recent_values(rows, candidates, live):
+def carry_recent_values(rows, history, latest_time, live):
     """Retain the latest non-empty per-item metric for at most eight hours."""
     result = {slug: dict(row) for slug, row in rows.items()}
-    latest_time = candidates[-1][0]
     stale_values = 0
     stale_items = set()
     unresolved = set()
@@ -129,7 +212,7 @@ def carry_recent_values(rows, candidates, live):
                 if isinstance(metric, dict) and metric.get("avg") is None:
                     unresolved.add((slug, key))
 
-    for captured_at, _path, _batch, previous_rows, _snapshot in reversed(candidates[:-1]):
+    for captured_at, previous_rows in reversed(sorted(history, key=lambda entry: entry[0])):
         age = latest_time - captured_at
         if age.total_seconds() <= 0:
             continue
@@ -162,19 +245,27 @@ def carry_recent_values(rows, candidates, live):
     return result, stale_values, len(stale_items)
 
 
-def build(write=True):
+def build(write=True, *, previous_revision=None):
     latest = read_json(DATA / "meta" / "latest.json")
     revision = str(latest.get("data_revision", ""))
     if not revision:
         raise ValueError("meta/latest.json is missing data_revision")
-    live = expected_live_items(read_json(DATA / "meta" / "items.json"))
+    items_doc = read_json(DATA / "meta" / "items.json")
+    live = expected_live_items(items_doc)
     candidates = complete_candidates(live, latest)
     if not candidates:
         print("No complete snapshot matches the current live item catalog; keeping the previous artifact.")
         return None
 
     captured_at, path, batch, rows, snapshot = candidates[-1]
-    rows, stale_values, stale_items = carry_recent_values(rows, candidates, live)
+    history = [(entry[0], entry[3]) for entry in candidates[:-1]]
+    if (previous_revision and captured_at == parse_time(latest.get("last_snapshot")) and
+            revision == items_doc.get("data_revision") == snapshot.get("data_revision")):
+        previous = previous_additive_history(previous_revision, items_doc, live, captured_at)
+        if previous is not None:
+            history.insert(0, previous)
+            print(f"Verified additive Price fallback batch at {previous[0].isoformat()}.")
+    rows, stale_values, stale_items = carry_recent_values(rows, history, captured_at, live)
     payload = {
         "schema_version": 1,
         "data_revision": revision,
@@ -202,4 +293,6 @@ def build(write=True):
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--previous-revision", help="Full Git SHA of the pre-capture Price dataset")
+    build(previous_revision=parser.parse_args().previous_revision)

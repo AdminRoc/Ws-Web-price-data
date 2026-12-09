@@ -70,6 +70,13 @@ jobs:
           fetch-depth: 1
           ref: main
 
+      - name: Pin the previously committed Price dataset
+        id: prior_data
+        if: ${{ github.event.inputs.publish_existing != 'true' }}
+        run: |
+          revision="$(git rev-parse --verify 'HEAD^{commit}')"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
       - name: 安装依赖
         run: pip install aiohttp -q
 
@@ -98,7 +105,9 @@ jobs:
 
       - name: Build complete current item-average artifact
         if: ${{ github.event.inputs.publish_existing != 'true' }}
-        run: python3 scripts/build_item_averages.py
+        env:
+          PREVIOUS_DATA_REVISION: ${{ steps.prior_data.outputs.revision }}
+        run: python3 scripts/build_item_averages.py --previous-revision "$PREVIOUS_DATA_REVISION"
 
       - name: Build release manifest and lazy history indexes
         if: ${{ github.event.inputs.publish_existing != 'true' }}
