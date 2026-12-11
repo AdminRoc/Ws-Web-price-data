@@ -29,6 +29,8 @@ import statistics
 import sys
 from datetime import date, datetime, timezone, timedelta
 
+from history_files import json_bytes, read_json, replace_documents, valid_slug
+
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 DATA_REVISION = os.environ.get("DATA_REVISION", "")
 SCHEMA_VERSION = 2
@@ -81,47 +83,45 @@ def _mean(vals):
 
 
 def load_json(path, default=None):
-    # 兼容加密：优先走 crypto_price 透传解密，无 SECRET 时回退明文
-    if os.environ.get("PRICE_DATA_SECRET"):
-        try:
-            import crypto_price as _cp
-            v = _cp.load_json(path)
-            if v is not None:
-                return v
-        except Exception:
-            pass
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
+    _, value = read_json(path)
+    return default if value is None else value
 
 
 def save_json(path, obj):
     """所有当前产物均使用明文 JSON，保留稳定路径与既有 schema。"""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+    before, _ = read_json(path)
+    replace_documents({path: (before, json_bytes(obj))})
 
 
 # ── 1. 日均价聚合(前一日)───────────────────────────────────────────────
-def aggregate_daily(date, force=False):
+def aggregate_daily(date, force=False, *, series_metadata=None):
     """聚合指定 UTC+8 日期的全部快照批次 → data/daily/{date}.json。幂等。"""
     out_path = os.path.join(DAILY_DIR, f"{date}.json")
-    if os.path.exists(out_path) and not force:
+    previous_bytes, previous = read_json(out_path)
+    if previous is not None and not isinstance(previous.get("items"), dict):
+        raise ValueError(f"Invalid historical daily items: {out_path}")
+    if previous is not None and not force:
+        if series_metadata is not None:
+            replace_documents(plan_series(date, previous["items"], series_metadata))
         print(f"  [跳过] {date} 日均价已存在")
         return out_path, True
 
     snap_path = os.path.join(SNAPSHOTS_DIR, f"{date}.json")
     snap = load_json(snap_path)
-    batches = (snap or {}).get("batches") or []
+    if snap is not None and (snap.get("date") != date or not isinstance(snap.get("batches"), list)):
+        raise ValueError(f"Invalid historical snapshot envelope: {snap_path}")
+    batches = snap["batches"] if snap is not None else []
     if not batches:
         print(f"  [跳过] {date} 无快照文件或批次为空")
         return None, False
 
     items = {}
     for batch in batches:
-        for slug, rec in (batch.get("items") or {}).items():
+        if not isinstance(batch, dict) or not isinstance(batch.get("items"), dict):
+            raise ValueError(f"Invalid historical snapshot batch: {snap_path}")
+        for slug, rec in batch["items"].items():
+            if not isinstance(rec, dict):
+                raise ValueError(f"Invalid historical snapshot item: {slug}")
             items.setdefault(slug, []).append(rec)
 
     daily_items = {}
@@ -171,21 +171,22 @@ def aggregate_daily(date, force=False):
         },
         "items": daily_items,
     }
-    save_json(out_path, doc)
+    updates = {out_path: (previous_bytes, json_bytes(doc))}
+    if series_metadata is not None:
+        updates.update(plan_series(date, daily_items, series_metadata))
+    replace_documents(updates)
     print(f"  [聚合] {date} → {out_path} ({len(daily_items)} 物品)")
     return out_path, False
 
 
 # ── 2. 系列追加(前一日)─────────────────────────────────────────────────
-def append_series(date, items_meta):
-    """把某日日均价追加进 data/series/{slug}.json(幂等:已含该日则跳过;超 1000 天裁剪)。"""
-    daily = load_json(os.path.join(DAILY_DIR, f"{date}.json"))
-    if not daily or not daily.get("items"):
-        return 0
-    n = 0
-    for slug, entry in daily["items"].items():
+def plan_series(date, items, items_meta):
+    updates = {}
+    for slug, entry in items.items():
+        if not valid_slug(slug):
+            raise ValueError(f"Invalid historical series slug: {slug!r}")
         series_path = os.path.join(SERIES_DIR, f"{slug}.json")
-        series = load_json(series_path)
+        before, series = read_json(series_path)
         if series is None:
             meta = (items_meta or {}).get(slug) or {}
             series = {
@@ -195,9 +196,12 @@ def append_series(date, items_meta):
                 "category": meta.get("category") or "other",
                 "days": [],
             }
-        days = series.get("days") or []
-        if days and days[-1].get("d") == date:
-            continue  # 已追加
+        days = series.get("days")
+        if series.get("slug") != slug or not isinstance(days, list):
+            raise ValueError(f"Invalid historical series: {series_path}")
+        dates = [day.get("d") if isinstance(day, dict) else None for day in days]
+        if any(not isinstance(day, str) for day in dates) or sorted(set(dates)) != dates:
+            raise ValueError(f"Invalid or repeated dates in historical series: {series_path}")
         day_entry = {
             "d": date,
             "avg": entry["avg"],
@@ -209,16 +213,31 @@ def append_series(date, items_meta):
             day_entry["avg_zero"] = entry["avg_zero"]["avg"]
         if entry.get("avg_max"):
             day_entry["avg_max"] = entry["avg_max"]["avg"]
+        if date in dates:
+            continue
+        if dates and date < dates[-1]:
+            raise ValueError(f"Late daily aggregate would alter established history: {series_path}")
         days.append(day_entry)
         # 滚动保留 1000 天
         if len(days) > SERIES_RETENTION_DAYS:
             days = days[-SERIES_RETENTION_DAYS:]
         series["days"] = days
-        save_json(series_path, series)
-        n += 1
-    if n:
-        print(f"  [系列] {date} 追加 {n} 个物品系列")
-    return n
+        updates[series_path] = (before, json_bytes(series))
+    return updates
+
+
+def append_series(date, items_meta):
+    """把某日日均价追加进 data/series/{slug}.json。"""
+    daily = load_json(os.path.join(DAILY_DIR, f"{date}.json"))
+    if daily is None:
+        return 0
+    if not isinstance(daily.get("items"), dict):
+        raise ValueError(f"Invalid historical daily items: {date}")
+    updates = plan_series(date, daily["items"], items_meta)
+    replace_documents(updates)
+    if updates:
+        print(f"  [系列] {date} 追加 {len(updates)} 个物品系列")
+    return len(updates)
 
 
 # ── 3. 预测模型(与 DESIGN §8 / 站点 js/model-config.js 一致)────────────
@@ -542,9 +561,7 @@ def main():
         # 昨日 = 今日 UTC+8 减 1 天(时间戳可能跨 0 点,按 UTC+8 归属日聚合)
         yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
         print(f"== 日均价聚合(目标日 {yesterday},今日 {today}) ==", flush=True)
-        aggregate_daily(yesterday, force=args.force)
-        # 即使 daily 已在上次中断后存在，也要补齐可能漏写的 series。
-        append_series(yesterday, items_meta)
+        aggregate_daily(yesterday, force=args.force, series_metadata=items_meta)
         cleanup(today)
         if os.path.isdir(DAILY_DIR):
             daily_files = sorted(f for f in os.listdir(DAILY_DIR) if f.endswith(".json"))

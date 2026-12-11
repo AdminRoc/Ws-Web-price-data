@@ -1,8 +1,6 @@
 """Stable Warframe.market item identity checks and safe historical slug migration."""
-import json
-import os
-import tempfile
 from pathlib import Path
+from history_files import json_bytes, read_json, replace_documents, valid_slug
 
 
 def english_name(item):
@@ -18,12 +16,19 @@ def _name_key(name):
 def validate_current_items(items, minimum=1500):
     if len(items) < minimum:
         raise ValueError('WM item manifest below minimum count: %d' % len(items))
+    if any(not isinstance(item, dict) for item in items):
+        raise ValueError('WM item manifest has malformed rows')
     ids = [str(item.get('id') or '') for item in items]
-    slugs = [str(item.get('slug') or '') for item in items]
+    slugs = [item.get('slug') for item in items]
     if any(not value for value in ids) or len(set(ids)) != len(ids):
         raise ValueError('WM item manifest has missing or duplicate stable ids')
-    if any(not value for value in slugs) or len(set(slugs)) != len(slugs):
-        raise ValueError('WM item manifest has missing or duplicate slugs')
+    if any(not valid_slug(value) for value in slugs) or len(set(slugs)) != len(slugs):
+        raise ValueError('WM item manifest has malformed or duplicate slugs')
+
+
+# The active-only sidecar predates this guard. This exact historical owner is
+# attested by AdminRoc/Ws-Web-assets@52b7b366 .github/scripts/wm-retired-items.json.
+REVIEWED_RETIRED_OWNERS = {"praghasa_throne_room_scene": "6214e890e3c4660048a8b981"}
 
 
 def build_slug_renames(previous_meta, previous_ids, current_items, minimum=1500):
@@ -47,10 +52,18 @@ def build_slug_renames(previous_meta, previous_ids, current_items, minimum=1500)
     unresolved = []
     previous_ids = previous_ids or {}
     for old_slug, old in (previous_meta or {}).items():
-        if old.get('wm_deleted') is True:
-            continue
+        if not valid_slug(old_slug) or not isinstance(old, dict):
+            raise ValueError("Invalid historical item catalog entry")
         old_id = str(previous_ids.get(old_slug) or old.get('wm_id') or '')
-        if old_id:
+        if old.get('wm_deleted') is True:
+            old_id = old_id or REVIEWED_RETIRED_OWNERS.get(old_slug, '')
+            reused = current_by_slug.get(old_slug)
+            if reused is not None and str(reused["id"]) != old_id:
+                raise ValueError(f'retired WM slug has a different or unproven owner: {old_slug}')
+            current = current_by_id.get(old_id)
+            if current is None:
+                continue
+        elif old_id:
             current = current_by_id.get(old_id)
         else:
             old_name = _name_key(old.get('name'))
@@ -87,30 +100,38 @@ def remap_previous_metadata(previous_meta, renames):
     return remapped
 
 
-def _load_json(path):
-    with open(path, 'r', encoding='utf-8') as stream:
-        return json.load(stream)
-
-
-def _write_json_atomic(path, document):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(document, stream, ensure_ascii=False, separators=(',', ':'))
-        os.replace(temporary, path)
-    except Exception:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+def validate_new_slug_history(data_dir, previous_meta, previous_ids, items):
+    new_items = {item["slug"]: str(item["id"]) for item in items
+                 if item["slug"] not in previous_meta}
+    if not new_items:
+        return
+    for slug in new_items.keys() & previous_ids.keys():
+        if new_items[slug] != previous_ids[slug]:
+            raise ValueError("Historical price slug has another owner: " + slug)
+    unresolved = set(new_items) - previous_ids.keys()
+    if not unresolved:
+        return
+    root = Path(data_dir)
+    for slug in unresolved:
+        if (root / "series" / (slug + ".json")).exists():
+            raise ValueError("Historical price series has an unknown owner: " + slug)
+    for kind in ("snapshots", "daily"):
+        for path in sorted((root / kind).glob("*.json")):
+            _, document = read_json(path)
+            batches = document.get("batches") if kind == "snapshots" else [document]
+            if not isinstance(batches, list):
+                raise ValueError(f"Invalid historical snapshot: {path}")
+            for batch in batches:
+                bucket = batch.get("items") if isinstance(batch, dict) else None
+                if not isinstance(bucket, dict):
+                    raise ValueError(f"Invalid historical items: {path}")
+                if unresolved.intersection(bucket):
+                    raise ValueError(f"Historical price sample has an unknown owner: {path}")
 
 
 def _rekey_items_map(items, renames, source):
     if not isinstance(items, dict):
-        return False
+        raise ValueError("Invalid historical item map: " + source)
     changed = False
     for old_slug, new_slug in renames.items():
         if old_slug not in items:
@@ -126,42 +147,47 @@ def _rekey_items_map(items, renames, source):
 def plan_history_rekeys(data_dir, renames, current_by_slug):
     """Preflight all history collisions and return a write plan without changing files."""
     if not renames:
-        return [], [], {'snapshots': 0, 'daily': 0, 'series': 0}
+        return {}, {'snapshots': 0, 'daily': 0, 'series': 0}
+    if any(not valid_slug(old) or not valid_slug(new) for old, new in renames.items()):
+        raise ValueError("Invalid historical slug migration")
     root = Path(data_dir)
-    doc_updates = []
+    updates = {}
     counts = {'snapshots': 0, 'daily': 0, 'series': 0}
 
     for directory, kind in ((root / 'snapshots', 'snapshots'), (root / 'daily', 'daily')):
         if not directory.exists():
             continue
         for path in sorted(directory.glob('*.json')):
-            document = _load_json(path)
+            before, document = read_json(path)
             changed = False
             if kind == 'snapshots':
-                for batch in document.get('batches') or []:
+                batches = document.get('batches')
+                if not isinstance(batches, list) or not all(isinstance(batch, dict) for batch in batches):
+                    raise ValueError(f"Invalid historical snapshot: {path}")
+                for batch in batches:
                     changed = _rekey_items_map(batch.get('items'), renames, str(path)) or changed
             else:
                 changed = _rekey_items_map(document.get('items'), renames, str(path))
             if changed:
-                doc_updates.append((path, document, kind))
+                updates[path] = (before, json_bytes(document))
                 counts[kind] += 1
 
     series_dir = root / 'series'
-    series_moves = []
     if series_dir.exists():
-        source_slugs = {old for old in renames if (series_dir / (old + '.json')).is_file()}
         destinations = set()
-        for old_slug in source_slugs:
+        for old_slug in sorted(renames):
             new_slug = renames[old_slug]
+            source = series_dir / (old_slug + '.json')
+            before, document = read_json(source)
+            if document is None:
+                continue
             target = series_dir / (new_slug + '.json')
             if new_slug in destinations:
                 raise ValueError('multiple series files target %s' % target)
             destinations.add(new_slug)
             if target.exists():
                 raise ValueError('series file collision: %s already exists' % target)
-            source = series_dir / (old_slug + '.json')
-            document = _load_json(source)
-            if not isinstance(document, dict):
+            if document.get("slug") != old_slug or not isinstance(document.get("days"), list):
                 raise ValueError('invalid series document: %s' % source)
             document['slug'] = new_slug
             meta = current_by_slug.get(new_slug) or {}
@@ -172,23 +198,20 @@ def plan_history_rekeys(data_dir, renames, current_by_slug):
             document['name'] = en
             document['name_zh'] = zh
             document['category'] = meta.get('category') or document.get('category') or 'other'
-            series_moves.append((source, target, document))
+            updates[target] = (None, json_bytes(document))
+            updates[source] = (before, None)
             counts['series'] += 1
 
-    return doc_updates, series_moves, counts
+    return updates, counts
 
 
 def apply_history_rekeys(data_dir, renames, current_by_slug):
     """Apply the fully preflighted history migration on the workflow runner."""
-    doc_updates, series_moves, counts = plan_history_rekeys(data_dir, renames, current_by_slug)
-    for path, document, kind in doc_updates:
-        _write_json_atomic(path, document)
-    for source, target, document in series_moves:
-        _write_json_atomic(target, document)
-        source.unlink()
+    updates, counts = plan_history_rekeys(data_dir, renames, current_by_slug)
+    replace_documents(updates)
     return counts
 
 
-def write_identity_sidecar(path, items):
+def identity_document(items):
     mapping = {item['slug']: str(item['id']) for item in items}
-    _write_json_atomic(path, {'schema_version': 1, 'source': 'warframe.market/v2/items', 'items': mapping})
+    return {'schema_version': 1, 'source': 'warframe.market/v2/items', 'items': mapping}

@@ -1,0 +1,159 @@
+"""Offline regressions for capture, history and the declared public order shape."""
+
+import asyncio
+from email.utils import formatdate
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+spec = importlib.util.spec_from_file_location("capture_under_test", SCRIPTS / "fetch_snapshots.py")
+capture = importlib.util.module_from_spec(spec)
+with patch.dict(sys.modules, {"aiohttp": SimpleNamespace(ClientTimeout=lambda **_: None)}):
+    spec.loader.exec_module(capture)
+
+import aggregate_daily
+from item_identity import build_slug_renames, validate_new_slug_history
+
+
+class Reply:
+    def __init__(self, payload=None, status=200, retry_after=None):
+        self.payload = payload
+        self.status = status
+        self.headers = {"Retry-After": retry_after} if retry_after else {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def json(self, **kwargs):
+        return self.payload
+
+
+class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
+    now = 1800000000
+
+    async def orders(self, reply, budget=1000):
+        session = SimpleNamespace(get=lambda *a, **kw: reply)
+        limiter = SimpleNamespace(wait=AsyncMock())
+        throttle = SimpleNamespace(record=lambda _: None, jitter=lambda: 0)
+        with patch.object(capture.time, "time", return_value=self.now), patch.object(capture.asyncio, "sleep", AsyncMock()):
+            _, result = await capture.fetch_item(
+                session, asyncio.Semaphore(1), limiter, {"id": "fixture-id", "slug": "sample"}, 5, throttle, self.now + budget,
+            )
+        return result
+
+    async def test_empty_order_array_is_distinct_from_malformed_envelopes(self):
+        self.assertEqual((await self.orders(Reply({"data": []})))["total"], 0)
+        for response in ({}, {"data": None}, {"data": {}}, {"data": [None]}):
+            with self.subTest(response=response):
+                self.assertEqual(await self.orders(Reply(response)), "ERROR")
+
+    async def test_item_id_is_contextual_and_a_conflicting_id_is_rejected(self):
+        order = {"type": "sell", "platinum": 20, "rank": 5, "user": {"status": "online", "platform": "xbox", "crossplay": True}}
+        self.assertEqual((await self.orders(Reply({"data": [order]})))["avg_max"]["avg"], 20)
+        self.assertEqual(await self.orders(Reply({"data": [{**order, "itemId": "other"}]})), "ERROR")
+
+    async def test_catalog_retry_respects_seconds_and_http_date(self):
+        for header in ("300", formatdate(self.now + 300, usegmt=True)):
+            replies = iter([Reply(status=429, retry_after=header), Reply({"data": [{"id": "test"}]})])
+            session = SimpleNamespace(get=lambda *a, **kw: next(replies))
+            with (
+                patch.object(capture.time, "time", return_value=self.now),
+                patch.object(capture.random, "random", return_value=0),
+                patch.object(capture.asyncio, "sleep", AsyncMock()) as delay,
+            ):
+                await capture.fetch_items(session)
+                delay.assert_awaited_once_with(300)
+
+    async def test_item_does_not_sleep_past_budget(self):
+        self.assertEqual(await self.orders(Reply(status=429, retry_after="300"), budget=10), "SKIPPED")
+
+
+class PriceHistoryTests(unittest.TestCase):
+    date = "2026-12-11"
+    timestamp = "2026-12-11T05:00:00Z"
+    entry = {"sample": {"avg": 16, "count": 1, "used": 1}}
+
+    def test_unreadable_or_malformed_snapshot_preserves_exact_bytes(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(capture, "SNAPSHOTS_DIR", folder):
+            target = Path(folder) / f"{self.date}.json"
+            for prior in (b"invalid json", b'{"date":"2026-12-11","batches":null}'):
+                target.write_bytes(prior)
+                with self.assertRaises((RuntimeError, ValueError)):
+                    capture.append_snapshot(self.date, self.entry, self.timestamp, 1, 0)
+                self.assertEqual(target.read_bytes(), prior)
+
+    def test_reused_run_identity_is_idempotent_but_conflicting_capture_is_rejected(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(capture, "SNAPSHOTS_DIR", folder),
+            patch.dict(capture.os.environ, {"GITHUB_RUN_ID": "987000"}),
+        ):
+            target = Path(folder) / f"{self.date}.json"
+            capture.append_snapshot(self.date, self.entry, self.timestamp, 1, 0)
+            original = target.read_bytes()
+            capture.append_snapshot(self.date, self.entry, self.timestamp, 1, 0)
+            self.assertEqual(target.read_bytes(), original)
+            with self.assertRaises((RuntimeError, ValueError)):
+                capture.append_snapshot(self.date, {"sample": {"avg": 20}}, self.timestamp, 1, 0)
+            self.assertEqual(target.read_bytes(), original)
+
+    def test_late_capture_does_not_append_to_a_closed_beijing_day(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            snapshots, daily = root / "snapshots", root / "daily"
+            daily.mkdir()
+            source = daily / f"{self.date}.json"
+            source.write_bytes(b'{"fixture":"original aggregate"}')
+            with patch.multiple(capture, SNAPSHOTS_DIR=snapshots, DAILY_DIR=daily):
+                with self.assertRaisesRegex(ValueError, "existing daily aggregate"):
+                    capture.append_snapshot(self.date, self.entry, self.timestamp, 1, 0)
+            self.assertFalse(snapshots.exists())
+            self.assertEqual(source.read_bytes(), b'{"fixture":"original aggregate"}')
+
+    def test_bad_later_series_is_detected_before_any_series_write(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            good, bad = root / "a.json", root / "b.json"
+            good.write_text('{"slug":"a","days":[{"d":"2026-12-10","avg":8}]}', encoding="utf-8")
+            bad.write_bytes(b"missing valid JSON")
+            day = root / f"{self.date}.json"
+            day.write_text(json.dumps({"items": {"a": {"avg": 9}, "b": {"avg": 10}}}), encoding="utf-8")
+            original = {p: p.read_bytes() for p in (good, bad)}
+            with patch.multiple(aggregate_daily, DAILY_DIR=folder, SERIES_DIR=folder):
+                with self.assertRaises((RuntimeError, ValueError)):
+                    aggregate_daily.append_series(self.date, {})
+            self.assertEqual({p: p.read_bytes() for p in original}, original)
+
+    def test_retired_slug_reuse_requires_the_proven_owner(self):
+        name = "praghasa_throne_room_scene"
+        known = "6214e890e3c4660048a8b981"
+        metadata = {name: {"wm_deleted": True}}
+        with self.assertRaisesRegex(ValueError, "retired"):
+            build_slug_renames(metadata, {}, [{"slug": name, "id": "different"}], minimum=1)
+        self.assertEqual(build_slug_renames(metadata, {}, [{"slug": name, "id": known}], minimum=1), {})
+        with self.assertRaisesRegex(ValueError, "retired"):
+            build_slug_renames({"unknown": {"wm_deleted": True}}, {}, [{"slug": "unknown", "id": known}], minimum=1)
+
+    def test_history_without_catalog_proof_cannot_be_adopted_by_a_reused_slug(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            history = root / "daily/2026-12-10.json"
+            history.parent.mkdir()
+            prior = b'{"items":{"orphan_slug":{"avg":20}}}'
+            history.write_bytes(prior)
+            candidate = [{"id": "unrelated", "slug": "orphan_slug"}]
+            with self.assertRaisesRegex(ValueError, "unknown owner"):
+                validate_new_slug_history(root, {}, {}, candidate)
+            self.assertEqual(history.read_bytes(), prior)
+            validate_new_slug_history(root, {}, {"orphan_slug": "unrelated"}, candidate)

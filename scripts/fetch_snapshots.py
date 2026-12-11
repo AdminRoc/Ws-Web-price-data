@@ -37,6 +37,7 @@
   - MAX_RPS   默认 3.0(wfm-docs 限速,不建议调高)
 """
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -47,13 +48,17 @@ from collections import deque
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
+from pathlib import Path
+
+from history_files import json_bytes, read_bytes, read_json, replace_documents
 
 from item_identity import (
-    apply_history_rekeys,
     build_slug_renames,
+    identity_document,
+    plan_history_rekeys,
     remap_previous_metadata,
     validate_current_items,
-    write_identity_sidecar,
+    validate_new_slug_history,
 )
 
 import aiohttp
@@ -86,6 +91,7 @@ GENERATOR_VERSION = "fetch-snapshots-v2"
 DATA_REVISION = os.environ.get("DATA_REVISION", "working-tree")
 MODEL_VERSION = "price-model-v1"
 SNAPSHOTS_DIR = os.path.join(DATA_DIR, "snapshots")
+DAILY_DIR = os.path.join(DATA_DIR, "daily")
 ITEMS_OUT = os.path.join(DATA_DIR, "meta", "items.json")
 IDENTITIES_OUT = os.path.join(DATA_DIR, "meta", "wm-identities.json")
 MAX_ITEMS = int(os.environ.get("MAX_ITEMS", "0") or 0)
@@ -146,24 +152,6 @@ class RateLimiter:
 
 def _utc_now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def load_json(path, default=None):
-    # 迁移期间兼容旧密文；正常生产只写明文。
-    try:
-        # 优先走 crypto_price（需 PRICE_DATA_SECRET），无 SECRET 时回退明文
-        if os.environ.get("PRICE_DATA_SECRET"):
-            try:
-                import crypto_price as _cp
-                v = _cp.load_json(path)
-                if v is not None:
-                    return v
-            except Exception:
-                pass
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
 
 
 def _backoff(attempt, resp=None):
@@ -252,22 +240,65 @@ def _item_meta(it, previous=None):
     }
 
 
-async def fetch_items(session):
+def response_array(payload):
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise ValueError("WM success response must contain a data array")
+    return payload["data"]
+
+
+def order_rows(payload, item_id, max_rank):
+    orders = response_array(payload)
+    for order in orders:
+        if not isinstance(order, dict):
+            raise ValueError("WM orders contain a non-object row")
+        # itemId is contextual on the official per-item endpoint. When the
+        # representation includes it, it must match the requested stable ID.
+        if "itemId" in order and order["itemId"] != item_id:
+            raise ValueError("WM order belongs to a different item")
+        kind = order.get("type", order.get("order_type", order.get("orderType")))
+        status = order.get("user")
+        rank = order.get("rank")
+        if (kind not in ("sell", "buy") or type(order.get("platinum")) is not int or order["platinum"] <= 0 or
+                not isinstance(status, dict) or status.get("status") not in ("online", "ingame", "offline") or
+                ("visible" in order and type(order["visible"]) is not bool) or
+                (rank is not None and (type(rank) is not int or not 0 <= rank <= (max_rank or 0)))):
+            raise ValueError("WM order has invalid price, type, seller status, visibility or rank")
+    return orders
+
+
+async def retry_wait(delay, deadline):
+    if delay >= deadline - time.time():
+        return False
+    await asyncio.sleep(delay)
+    return True
+
+
+async def fetch_items(session, deadline=None):
     """全量物品清单,指数退避重试;失败会中断本次运行(workflow 自动重试)。"""
     url = f"{DIRECT_URL}/v2/items"
+    if deadline is None:
+        deadline = time.time() + RUN_TIME_BUDGET
     last = None
     for attempt in range(ITEMS_RETRIES):
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise TimeoutError("Market catalog retry budget exhausted")
+        response = None
         try:
             async with session.get(url, headers=HEADERS,
-                                   timeout=aiohttp.ClientTimeout(total=ITEMS_TIMEOUT)) as r:
+                                   timeout=aiohttp.ClientTimeout(total=min(ITEMS_TIMEOUT, remaining))) as r:
                 if r.status != 200:
+                    response = r
                     last = RuntimeError(f"GET {url} -> HTTP {r.status}")
                     raise last
-                return await r.json(content_type=None)
+                payload = await r.json(content_type=None)
+                response_array(payload)
+                return payload
         except Exception as e:
             last = e
             if attempt < ITEMS_RETRIES - 1:
-                await asyncio.sleep(_backoff(attempt))
+                if not await retry_wait(_backoff(attempt, response), deadline):
+                    raise TimeoutError("Market catalog retry would exceed the capture budget") from e
                 continue
             raise
     raise last
@@ -277,30 +308,32 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
     """单物品抓取:返回 (slug, 结果) / (slug, "ERROR") / (slug, "SKIPPED")。
     每次请求发起前经 RateLimiter 限速(≤3 req/s);尝试前检查总截止时间(deadline)。"""
     slug = item['slug']
-    item_id = quote(str(item['id']), safe='')
-    url = f"{DIRECT_URL}/v2/orders/itemId/{item_id}"
+    item_id = str(item["id"])
+    url = f"{DIRECT_URL}/v2/orders/itemId/{quote(item_id, safe='')}"
     async with sem:
         for attempt in range(MAX_RETRIES):
-            if time.time() > deadline:
+            if time.time() >= deadline:
                 return slug, "SKIPPED"
             try:
                 await limiter.wait()   # wfm-docs:公共 API ≤3 req/s
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return slug, "SKIPPED"
                 async with session.get(url, headers=HEADERS,
-                                       timeout=aiohttp.ClientTimeout(total=20)) as r:
+                                       timeout=aiohttp.ClientTimeout(total=min(20, remaining))) as r:
                     if r.status in (429, 509):
                         throttle.record(False)
-                        await asyncio.sleep(_backoff(attempt, r))
+                        if not await retry_wait(_backoff(attempt, r), deadline):
+                            return slug, "SKIPPED"
                         continue
                     if r.status != 200:
                         throttle.record(False)
                         if attempt < MAX_RETRIES - 1:
-                            await asyncio.sleep(1 + random.random())
+                            if not await retry_wait(max(1 + random.random(), _backoff(0, r)), deadline):
+                                return slug, "SKIPPED"
                             continue
                         return slug, "ERROR"
-                    data = await r.json(content_type=None)
-                    orders = data.get("data") or []
-                    throttle.record(True)
-                    await asyncio.sleep(throttle.jitter())
+                    orders = order_rows(await r.json(content_type=None), item_id, max_rank)
                     result = calc_avg(orders)
                     result["total"] = len(orders)   # 全部订单数(含 offline/求购,市场活跃度代理指标)
                     # 求购均价(价差统计用,与卖单同口径但取 buy 单)
@@ -312,10 +345,13 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
                         result["avg_zero"] = calc_avg(orders, rank=0)
                         result["avg_max"] = calc_avg(orders, rank=max_rank)
                         result["max_rank"] = max_rank
+                    throttle.record(True)
+                    await retry_wait(throttle.jitter(), deadline)
                     return slug, result
             except Exception:
                 throttle.record(False)
-                await asyncio.sleep(0.5 + random.random())
+                if attempt < MAX_RETRIES - 1 and not await retry_wait(0.5 + random.random(), deadline):
+                    return slug, "SKIPPED"
     return slug, "ERROR"
 
 
@@ -366,13 +402,46 @@ async def run_pass(session, sem, limiter, tasks, max_ranks, results, failed, rou
     return timed_out
 
 
-def append_snapshot(date, batch_items, generated, planned_items, error_items):
-    """向当日快照文件追加一个批次，始终写明文 JSON。"""
-    os.makedirs(SNAPSHOTS_DIR, exist_ok=True)
-    snap_path = os.path.join(SNAPSHOTS_DIR, f"{date}.json")
-    data = load_json(snap_path, default={}) or {}
-    batches = data.get("batches") or []
-    batches.append({"time": generated, "planned_items": planned_items, "captured_items": len(batch_items), "error_items": error_items, "items": batch_items})
+def snapshot_batches(path, date):
+    before, data = read_json(path)
+    if data is None:
+        return before, {"batches": []}
+    if data.get("date") != date or not isinstance(data.get("batches"), list):
+        raise ValueError(f"Invalid historical snapshot envelope: {path}")
+    for batch in data["batches"]:
+        if not isinstance(batch, dict) or not isinstance(batch.get("items"), dict) or not isinstance(batch.get("time"), str):
+            raise ValueError(f"Invalid historical batch: {path}")
+    return before, data
+
+
+def plan_snapshot(date, batch_items, generated, planned_items, error_items):
+    path = Path(SNAPSHOTS_DIR) / f"{date}.json"
+    timestamp = datetime.strptime(generated, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    if timestamp.astimezone(TZ_CN).date().isoformat() != date:
+        raise ValueError("Capture date does not match its Beijing sampling date")
+    before, data = snapshot_batches(path, date)
+    batches = data["batches"]
+    batch = {"time": generated, "planned_items": planned_items, "captured_items": len(batch_items),
+             "error_items": error_items, "items": batch_items}
+    sample_sha256 = hashlib.sha256(json.dumps(batch, sort_keys=True, ensure_ascii=False,
+                                             allow_nan=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    explicit = os.environ.get("GITHUB_RUN_ID") or os.environ.get("PRICE_CAPTURE_ID")
+    batch_id = (("github:" if os.environ.get("GITHUB_RUN_ID") else "local:") + explicit
+                if explicit else "sample:" + sample_sha256)
+    matches = []
+    for sibling in sorted(path.parent.glob("*.json")):
+        history = batches if sibling == path else snapshot_batches(sibling, sibling.stem)[1]["batches"]
+        matches.extend((sibling, row) for row in history if row.get("batch_id") == batch_id)
+    if matches:
+        if len(matches) != 1 or matches[0][0] != path or matches[0][1].get("sample_sha256") != sample_sha256:
+            raise ValueError("Capture identity already exists with different data or multiple owners")
+        return path, before, None
+    daily = Path(DAILY_DIR) / path.name
+    if read_bytes(daily) is not None:
+        raise ValueError("Capture belongs to a day with an existing daily aggregate")
+    if batches and generated <= batches[-1]["time"]:
+        raise ValueError("Capture overlaps a historical batch or belongs to a closed sampling interval")
+    batches.append({**batch, "batch_id": batch_id, "sample_sha256": sample_sha256})
     data["schema_version"] = SCHEMA_VERSION
     data["generator_version"] = GENERATOR_VERSION
     data["data_revision"] = DATA_REVISION
@@ -380,15 +449,20 @@ def append_snapshot(date, batch_items, generated, planned_items, error_items):
     data["date"] = date
     data["tz"] = "Asia/Shanghai (UTC+8)"
     data["generated"] = generated
-    data["batches"] = batches
-    with open(snap_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-    print(f"  已追加批次 → {snap_path} (共 {len(batches)} 个批次,{len(batch_items)} 物品)", flush=True)
+    return path, before, data
 
 
-def write_items_manifest(items_meta):
-    os.makedirs(os.path.dirname(ITEMS_OUT), exist_ok=True)
-    manifest = {
+def append_snapshot(date, batch_items, generated, planned_items, error_items):
+    path, before, data = plan_snapshot(date, batch_items, generated, planned_items, error_items)
+    if data is None:
+        print("  同批数据已保存，保持原快照字节", flush=True)
+        return
+    replace_documents({path: (before, json_bytes(data))})
+    print(f"  已追加批次 → {path} (共 {len(data['batches'])} 个批次,{len(batch_items)} 物品)", flush=True)
+
+
+def items_manifest(items_meta):
+    return {
         "schema_version": SCHEMA_VERSION,
         "data_revision": DATA_REVISION,
         "model_version": MODEL_VERSION,
@@ -396,9 +470,6 @@ def write_items_manifest(items_meta):
         "source": DIRECT_URL + "/v2/items",
         "items": items_meta,
     }
-    with open(ITEMS_OUT, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, separators=(",", ":"))
-    print(f"  已写入物品清单 → {ITEMS_OUT} ({len(items_meta)} 物品)", flush=True)
 
 
 async def main():
@@ -411,27 +482,30 @@ async def main():
         print(f"[冒烟测试] MAX_ITEMS={MAX_ITEMS}", flush=True)
 
     print("正在获取全量物品列表...", flush=True)
+    t0 = time.time()
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(
             limit=CONCURRENCY, limit_per_host=CONCURRENCY, ttl_dns_cache=300)) as session:
-        items_data = await fetch_items(session)
+        items_data = await fetch_items(session, deadline=t0 + RUN_TIME_BUDGET)
 
-    items = (items_data or {}).get("data") or []
-    if not isinstance(items, list):
-        raise RuntimeError('WM item response data is not a list')
+    items = response_array(items_data)
     validate_current_items(items, minimum=1 if MAX_ITEMS > 0 else 1500)
     previous_items = {}
+    previous_ids = {}
     renames = {}
     if MAX_ITEMS <= 0:
-        previous_manifest = load_json(ITEMS_OUT)
-        if os.path.exists(ITEMS_OUT) and not isinstance(previous_manifest, dict):
-            raise RuntimeError('Previous price item manifest is unreadable; refusing to replace it')
-        previous_items = (previous_manifest or {}).get("items") or {}
-        previous_identity = load_json(IDENTITIES_OUT)
-        if os.path.exists(IDENTITIES_OUT) and not isinstance(previous_identity, dict):
-            raise RuntimeError('Previous WM identity sidecar is unreadable; refusing to re-key history')
-        previous_ids = (previous_identity or {}).get('items') or {}
+        catalog_before, previous_manifest = read_json(ITEMS_OUT)
+        identity_before, previous_identity = read_json(IDENTITIES_OUT)
+        if previous_manifest is not None:
+            previous_items = previous_manifest.get("items")
+        if previous_identity is not None:
+            previous_ids = previous_identity.get("items")
+        if not isinstance(previous_items, dict) or not isinstance(previous_ids, dict):
+            raise ValueError('Previous price identity documents lack their item maps')
         renames = build_slug_renames(previous_items, previous_ids, items)
+        validate_new_slug_history(DATA_DIR, previous_items, previous_ids, items)
         print(f"身份连续性验证通过：{len(items)} 个物品，{len(renames)} 个 slug 变更", flush=True)
+    else:
+        catalog_before = read_bytes(ITEMS_OUT)
     if MAX_ITEMS > 0:
         items = items[:MAX_ITEMS]
     slugs = [it["slug"] for it in items]
@@ -446,7 +520,6 @@ async def main():
     sem = asyncio.Semaphore(CONCURRENCY)
     throttle = Throttle(MAX_RPS)
     limiter = RateLimiter(MAX_RPS)
-    t0 = time.time()
 
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(
             limit=CONCURRENCY, limit_per_host=CONCURRENCY, ttl_dns_cache=300)) as session:
@@ -467,10 +540,6 @@ async def main():
     elapsed = time.time() - t0
     print(f"抓取完成!有均价:{has_avg}  共:{len(results)}/{len(slugs)}  耗时:{elapsed / 60:.1f} 分钟", flush=True)
 
-    if MAX_ITEMS <= 0 and renames:
-        counts = apply_history_rekeys(DATA_DIR, renames, {item['slug']: item for item in items})
-        print('历史 slug 安全迁移完成：' + ', '.join(f'{kind}={count}' for kind, count in counts.items()), flush=True)
-
     captured_at = datetime.now(timezone.utc)
     date = captured_at.astimezone(TZ_CN).date().isoformat()
     generated = captured_at.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -480,7 +549,17 @@ async def main():
         if slug in results:
             batch_items[slug] = results[slug]
     error_items = sum(1 for value in results.values() if value.get("error"))
-    append_snapshot(date, batch_items, generated, len(items), error_items)
+    path, before, snapshot = plan_snapshot(date, batch_items, generated, len(items), error_items)
+    if snapshot is None:
+        print("  同批数据已保存，保持历史、目录和身份字节", flush=True)
+        return
+    updates, counts = plan_history_rekeys(DATA_DIR, renames, {item['slug']: item for item in items})
+    if path in updates:
+        expected, migrated = updates[path]
+        if expected != before:
+            raise RuntimeError("Current snapshot changed during identity preflight")
+        snapshot["batches"] = json.loads(migrated)["batches"] + [snapshot["batches"][-1]]
+    updates[path] = before, json_bytes(snapshot)
 
     previous_by_current_slug = remap_previous_metadata(previous_items, renames)
     items_meta = {it["slug"]: _item_meta(it, previous_by_current_slug.get(it["slug"])) for it in items}
@@ -488,10 +567,16 @@ async def main():
         if slug not in items_meta and slug not in renames:
             retained = dict(previous)
             retained["wm_deleted"] = True
+            if previous_ids.get(slug):
+                retained["wm_id"] = previous_ids[slug]
             items_meta[slug] = retained
-    write_items_manifest(items_meta)
+    updates[Path(ITEMS_OUT)] = catalog_before, json_bytes(items_manifest(items_meta))
     if MAX_ITEMS <= 0:
-        write_identity_sidecar(IDENTITIES_OUT, items)
+        updates[Path(IDENTITIES_OUT)] = identity_before, json_bytes(identity_document(items))
+    replace_documents(updates)
+    if renames:
+        print('历史 slug 安全迁移完成：' + ', '.join(f'{kind}={count}' for kind, count in counts.items()), flush=True)
+    print(f"  已写入快照与物品目录 ({len(items_meta)} 物品)", flush=True)
 
 
 if __name__ == "__main__":

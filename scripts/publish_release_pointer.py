@@ -83,6 +83,37 @@ def snapshot_url(commit, slot, start, count):
     )
 
 
+def snapshot_file(commit, slot, file, attempts=1):
+    url = snapshot_url(commit, slot, file["start"], file["count"])
+    return get(url + "&v=" + str(time.time_ns()), attempts=attempts)
+
+
+def verify_current_snapshot(previous, payloads):
+    commit = previous.get("commit_sha")
+    snapshot = previous.get("snapshot") or {}
+    slot, files = snapshot.get("slot"), snapshot.get("files")
+    if (not isinstance(commit, str) or len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit)
+            or slot not in ("a", "b") or not isinstance(files, dict) or set(files) != set(payloads)):
+        raise SystemExit("Active release snapshot metadata is incomplete")
+    used_chunks = set()
+    for name, raw in payloads.items():
+        file = files[name]
+        if not isinstance(file, dict):
+            raise SystemExit("Active release snapshot entry is invalid: " + name)
+        start, count = file.get("start"), file.get("count")
+        if (type(start) is not int or type(count) is not int or not 0 <= start < SLOT_CHUNKS
+                or not 1 <= count <= 16 or start + count > SLOT_CHUNKS or file.get("sha256") != sha(raw)):
+            raise SystemExit("Active release snapshot entry is invalid: " + name)
+        indexes = set(range(start, start + count))
+        if indexes & used_chunks:
+            raise SystemExit("Active release snapshot entries overlap: " + name)
+        used_chunks.update(indexes)
+        if snapshot_file(commit, slot, file, attempts=2) != raw:
+            raise SystemExit("Active release snapshot bytes differ: " + name)
+    if current_pointer() != previous:
+        raise SystemExit("Active pointer changed during snapshot verification")
+
+
 def stage_snapshot(commit, previous, payloads, token):
     active = (previous or {}).get("snapshot") or {}
     slot = "b" if active.get("slot") == "a" else "a"
@@ -129,10 +160,9 @@ def stage_snapshot(commit, previous, payloads, token):
         stage_chunk(index, chunk)
     for path, raw in payloads.items():
         file = files[path]
-        url = snapshot_url(commit, slot, file["start"], file["count"])
         for attempt in range(7):
             try:
-                actual = get(url + "&v=" + str(time.time_ns()), attempts=1)
+                actual = snapshot_file(commit, slot, file)
                 if len(actual) == len(raw) and sha(actual) == file["sha256"]:
                     break
             except (urllib.error.URLError, TimeoutError):
@@ -212,7 +242,8 @@ def main():
 
     previous = previous
     if previous and previous.get("snapshot") and previous.get("manifest_sha256") == pointer["manifest_sha256"]:
-        print("Verified snapshot manifest is already current")
+        verify_current_snapshot(previous, payloads)
+        print(f"Active snapshot verified: commit={previous['commit_sha']} slot={previous['snapshot']['slot']} files={len(payloads)}")
         return
     if previous and previous.get("snapshot"):
         elapsed = time.time() - previous["snapshot"]["switched_at"] / 1000
