@@ -1,1 +1,1 @@
-{"slug":"sensate_shell","name":"Sensate Shell","name_zh":"感知弹头","category":"primary","days":[{"d":"2026-12-10","avg":23.4,"std":23.61,"valid":5,"avg_zero":28.8,"avg_max":36.4}]}
+{"slug":"sensate_shell","name":"Sensate Shell","name_zh":"感知弹头","category":"primary","days":[{"d":"2026-12-10","avg":23.4,"std":23.61,"valid":5,"avg_zero":28.8,"avg_max":36.4},{"d":"2026-12-11","avg":9.33,"std":0.82,"valid":6,"avg_zero":9.33,"avg_max":18.67}]}

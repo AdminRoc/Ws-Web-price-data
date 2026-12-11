@@ -1,1 +1,1 @@
-{"slug":"death_sender","name":"Death Sender","name_zh":"死亡使者","category":"primary","days":[{"d":"2026-12-10","avg":40.0,"std":15.23,"valid":4,"avg_zero":40.0,"avg_max":96.0}]}
+{"slug":"death_sender","name":"Death Sender","name_zh":"死亡使者","category":"primary","days":[{"d":"2026-12-10","avg":40.0,"std":15.23,"valid":4,"avg_zero":40.0,"avg_max":96.0},{"d":"2026-12-11","avg":14.83,"std":3.19,"valid":6,"avg_zero":16.0,"avg_max":25.0}]}

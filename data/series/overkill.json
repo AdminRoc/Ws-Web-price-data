@@ -1,1 +1,1 @@
-{"slug":"overkill","name":"Overkill","name_zh":"致死剂量","category":"primary","days":[{"d":"2026-12-10","avg":28.4,"std":2.07,"valid":5,"avg_zero":28.6,"avg_max":140.0}]}
+{"slug":"overkill","name":"Overkill","name_zh":"致死剂量","category":"primary","days":[{"d":"2026-12-10","avg":28.4,"std":2.07,"valid":5,"avg_zero":28.6,"avg_max":140.0},{"d":"2026-12-11","avg":25.33,"std":5.24,"valid":6,"avg_zero":25.83,"avg_max":46.67}]}

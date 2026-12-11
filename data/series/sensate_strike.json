@@ -1,1 +1,1 @@
-{"slug":"sensate_strike","name":"Sensate Strike","name_zh":"感知打击","category":"melee","days":[{"d":"2026-12-10","avg":94.0,"std":60.49,"valid":5,"avg_zero":103.2,"avg_max":111.5}]}
+{"slug":"sensate_strike","name":"Sensate Strike","name_zh":"感知打击","category":"melee","days":[{"d":"2026-12-10","avg":94.0,"std":60.49,"valid":5,"avg_zero":103.2,"avg_max":111.5},{"d":"2026-12-11","avg":47.33,"std":14.57,"valid":6,"avg_zero":49.67,"avg_max":67.5}]}

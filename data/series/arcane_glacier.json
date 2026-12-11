@@ -1,1 +1,1 @@
-{"slug":"arcane_glacier","name":"Arcane Glacier","name_zh":"赋能·冰川","category":"rare","days":[{"d":"2026-12-10","avg":23.8,"std":6.87,"valid":5,"avg_zero":23.8}]}
+{"slug":"arcane_glacier","name":"Arcane Glacier","name_zh":"赋能·冰川","category":"rare","days":[{"d":"2026-12-10","avg":23.8,"std":6.87,"valid":5,"avg_zero":23.8},{"d":"2026-12-11","avg":25.0,"std":12.74,"valid":6,"avg_zero":25.0,"avg_max":1000.0}]}

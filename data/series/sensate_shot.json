@@ -1,1 +1,1 @@
-{"slug":"sensate_shot","name":"Sensate Shot","name_zh":"感知射击","category":"secondary","days":[{"d":"2026-12-10","avg":32.2,"std":23.98,"valid":5,"avg_zero":34.2,"avg_max":39.25}]}
+{"slug":"sensate_shot","name":"Sensate Shot","name_zh":"感知射击","category":"secondary","days":[{"d":"2026-12-10","avg":32.2,"std":23.98,"valid":5,"avg_zero":34.2,"avg_max":39.25},{"d":"2026-12-11","avg":14.33,"std":3.27,"valid":6,"avg_zero":14.5,"avg_max":26.83}]}

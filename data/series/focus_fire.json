@@ -1,1 +1,1 @@
-{"slug":"focus_fire","name":"Focus Fire","name_zh":"集中火力","category":"primary","days":[{"d":"2026-12-10","avg":165.75,"std":223.59,"valid":4,"avg_zero":165.0,"avg_max":65.67}]}
+{"slug":"focus_fire","name":"Focus Fire","name_zh":"集中火力","category":"primary","days":[{"d":"2026-12-10","avg":165.75,"std":223.59,"valid":4,"avg_zero":165.0,"avg_max":65.67},{"d":"2026-12-11","avg":71.0,"std":14.0,"valid":6,"avg_zero":70.17,"avg_max":100.0}]}
