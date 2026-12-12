@@ -85,7 +85,10 @@ class PriceHistoryTests(unittest.TestCase):
     entry = {"sample": {"avg": 16, "count": 1, "used": 1}}
 
     def test_unreadable_or_malformed_snapshot_preserves_exact_bytes(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(capture, "SNAPSHOTS_DIR", folder):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.multiple(capture, SNAPSHOTS_DIR=folder, DAILY_DIR=Path(folder) / "daily"),
+        ):
             target = Path(folder) / f"{self.date}.json"
             for prior in (b"invalid json", b'{"date":"2026-12-11","batches":null}'):
                 target.write_bytes(prior)
@@ -96,7 +99,7 @@ class PriceHistoryTests(unittest.TestCase):
     def test_reused_run_identity_is_idempotent_but_conflicting_capture_is_rejected(self):
         with (
             tempfile.TemporaryDirectory() as folder,
-            patch.object(capture, "SNAPSHOTS_DIR", folder),
+            patch.multiple(capture, SNAPSHOTS_DIR=folder, DAILY_DIR=Path(folder) / "daily"),
             patch.dict(capture.os.environ, {"GITHUB_RUN_ID": "987000"}),
         ):
             target = Path(folder) / f"{self.date}.json"
