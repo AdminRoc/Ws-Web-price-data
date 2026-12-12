@@ -77,7 +77,8 @@ class ActiveSnapshotTests(unittest.TestCase):
                 MODULE.verify_current_snapshot(pointer, payloads)
 
     def test_publication_recovers_only_confirmed_damage_and_reads_the_new_active_slot(self):
-        for scenario in ("healthy", "missing active shard", "active read throttled", "missing after switch", "write throttled"):
+        for scenario in ("healthy", "missing active shard", "active read throttled", "missing after switch",
+                         "write throttled", "regional damage", "stale repair", "changed manifest"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 root = pathlib.Path(directory)
                 meta_name = "meta/latest.json"
@@ -103,6 +104,13 @@ class ActiveSnapshotTests(unittest.TestCase):
                     "snapshot": {"slot": "a", "files": files, "switched_at": 0},
                 }
                 active = previous
+                repair = ""
+                if scenario in {"regional damage", "stale repair", "changed manifest"}:
+                    if scenario == "changed manifest":
+                        previous["manifest_sha256"] = "f" * 64
+                    repair = MODULE.sha(json.dumps(previous, sort_keys=True, separators=(",", ":")).encode())
+                    if scenario == "stale repair":
+                        previous["snapshot"]["switched_at"] = 1
                 written = []
                 new_chunks = {}
 
@@ -129,7 +137,7 @@ class ActiveSnapshotTests(unittest.TestCase):
                         new_chunks[index] = base64.b64decode(request.data, validate=True)
                         return Response()
                     if slot == "a":
-                        if index == 0 or scenario == "healthy":
+                        if index == 0 or scenario in {"healthy", "regional damage", "stale repair", "changed manifest"}:
                             return Response(payloads[index])
                         if scenario == "active read throttled":
                             raise urllib.error.HTTPError(request.full_url, 429, "limited", {}, None)
@@ -143,8 +151,12 @@ class ActiveSnapshotTests(unittest.TestCase):
                       mock.patch.object(MODULE.subprocess, "check_output", side_effect=[new_revision, new_revision, new_revision]),
                       mock.patch.object(MODULE.urllib.request, "urlopen", side_effect=reply),
                       mock.patch.object(MODULE.time, "sleep"),
-                      mock.patch.dict(MODULE.os.environ, {"GITHUB_RUN_ID": "2", "KV_WRITE_TOKEN": "fixture"})):
-                    if scenario in ("active read throttled", "write throttled"):
+                      mock.patch.dict(MODULE.os.environ, {"GITHUB_RUN_ID": "2", "KV_WRITE_TOKEN": "fixture",
+                                                         "REPAIR_POINTER_SHA256": repair})):
+                    if scenario in ("stale repair", "changed manifest"):
+                        with self.assertRaisesRegex(SystemExit, "repair"):
+                            MODULE.main()
+                    elif scenario in ("active read throttled", "write throttled"):
                         with self.assertRaises(urllib.error.HTTPError) as failure:
                             MODULE.main()
                         self.assertEqual(failure.exception.code, 429)
@@ -157,9 +169,45 @@ class ActiveSnapshotTests(unittest.TestCase):
                     "healthy": [], "missing active shard": ["chunk 0", "chunk 1", "pointer"],
                     "active read throttled": [], "missing after switch": ["chunk 0", "chunk 1", "pointer"],
                     "write throttled": ["chunk 0"],
+                    "regional damage": ["chunk 0", "chunk 1", "pointer"],
+                    "stale repair": [], "changed manifest": [],
                 }
                 self.assertEqual(written, expected[scenario])
                 self.assertEqual(active["commit_sha"], new_revision if "pointer" in written else old_revision)
+
+
+class SnapshotCapacityTests(unittest.TestCase):
+    def test_repeated_release_plans_reuse_two_slots_and_ignore_unused_tails(self):
+        active, keys = None, set()
+        for generation in range(80):
+            size = (64, 3, 1, 64)[generation % 4]
+            payloads = {str(i): b"x" for i in range(size)}
+            layout, chunks = MODULE.plan_snapshot(active, payloads, {"release_id": str(generation)})
+            self.assertEqual(layout["slot"], "ab"[generation % 2])
+            self.assertEqual(len(chunks), size)
+            self.assertEqual(set(layout["files"]), set(payloads))
+            for name, file in layout["files"].items():
+                self.assertEqual((file["start"], file["count"]), (int(name), 1))
+                keys.add((layout["slot"], file["start"]))
+            active = {"snapshot": layout}
+        self.assertEqual(len(keys), 128)
+
+    def test_overflow_stops_before_staging(self):
+        cases = [
+            ({"item": b"x"}, {"extra": "界" * 21844}, "64 KiB"),
+            ({str(i): b"x" for i in range(65)}, {}, "two-slot"),
+            ({"huge": b"x" * (16 * MODULE.CHUNK_BYTES + 1)}, {}, "supported size"),
+            ({"empty": b""}, {}, "supported size"),
+        ]
+        with mock.patch.object(MODULE.urllib.request, "urlopen") as send:
+            for data, pointer, error in cases:
+                with self.subTest(error=error), self.assertRaisesRegex(SystemExit, error):
+                    MODULE.stage_snapshot("a" * 40, None, data, "fixture", pointer)
+            send.assert_not_called()
+
+    def test_invalid_previous_slot_cannot_select_a_destination(self):
+        with self.assertRaisesRegex(SystemExit, "active slot"):
+            MODULE.plan_snapshot({"snapshot": {"slot": "invalid"}}, {"x": b"x"}, {})
 
 
 if __name__ == "__main__":

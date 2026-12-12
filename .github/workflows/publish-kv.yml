@@ -2,6 +2,11 @@ name: Publish verified price raw release pointer
 
 on:
   workflow_dispatch:
+    inputs:
+      repair_pointer_sha256:
+        description: Only after confirmed regional shard loss. SHA-256 of the compact sorted active pointer.
+        required: false
+        type: string
 
 concurrency:
   group: price-data
@@ -24,5 +29,6 @@ jobs:
 
       - name: Verify pinned raw files and publish the small pointer
         env:
+          REPAIR_POINTER_SHA256: ${{ inputs.repair_pointer_sha256 }}
           KV_WRITE_TOKEN: ${{ secrets.KV_WRITE_TOKEN }}
         run: python3 scripts/publish_release_pointer.py

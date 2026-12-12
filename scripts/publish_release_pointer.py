@@ -161,8 +161,11 @@ def verify_published_snapshot(expected, payloads):
         raise SystemExit(f"Price active snapshot readback failed after pointer publication: {error}") from None
 
 
-def stage_snapshot(commit, previous, payloads, token):
+def plan_snapshot(previous, payloads, pointer):
+    """Budget all fixed keys and the stored pointer before sending any shard."""
     active = (previous or {}).get("snapshot") or {}
+    if previous is not None and (not isinstance(active, dict) or active.get("slot") not in ("a", "b")):
+        raise SystemExit("Cannot identify the active slot")
     slot = "b" if active.get("slot") == "a" else "a"
     files = {}
     chunks = []
@@ -174,6 +177,21 @@ def stage_snapshot(commit, previous, payloads, token):
         chunks.extend(parts)
     if len(chunks) > SLOT_CHUNKS:
         raise SystemExit("price snapshot exceeds the fixed two-slot KV budget")
+    layout = {"slot": slot, "files": files}
+    # The Edge function adds a millisecond timestamp to the stored pointer.
+    stored = dict(pointer, snapshot=dict(layout, switched_at=9999999999999))
+    if len(json.dumps(stored, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65536:
+        raise SystemExit("Stored release pointer exceeds the 64 KiB bound")
+    return layout, chunks
+
+
+def stage_snapshot(commit, previous, payloads, token, pointer):
+    layout, chunks = plan_snapshot(previous, payloads, pointer)
+    slot, files = layout["slot"], layout["files"]
+    # Each fixed key holds a 40-byte Git revision, colon and base64 payload.
+    encoded = sum(41 + 4 * ((len(chunk) + 2) // 3) for chunk in chunks)
+    print(f"KV candidate slot={slot} shards={len(chunks)}/{SLOT_CHUNKS} shard_value_bytes={encoded}")
+
     def stage_chunk(index, chunk):
         url = snapshot_url(commit, slot, index, 1)
         try:
@@ -225,7 +243,7 @@ def stage_snapshot(commit, previous, payloads, token):
                     raise SystemExit("Active price pointer changed during repair")
                 for index in range(file["start"], file["start"] + file["count"]):
                     stage_chunk(index, chunks[index])
-    return {"slot": slot, "files": files}
+    return layout
 
 
 def main():
@@ -290,9 +308,16 @@ def main():
     else:
         pointer["previous_commit_sha"] = None
 
-    previous = previous
-    if (previous and previous.get("snapshot") and previous.get("manifest_sha256") == pointer["manifest_sha256"]
-            and current_snapshot_healthy(previous, payloads)):
+    # The runner can see a complete replica while a different region consistently
+    # gets a 404. A publish-only repair is valid for exactly the observed pointer.
+    repair = os.environ.get("REPAIR_POINTER_SHA256", "")
+    same = previous and previous.get("snapshot") and previous.get("manifest_sha256") == pointer["manifest_sha256"]
+    if repair:
+        observed = sha(json.dumps(previous, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        if not same or repair != observed or previous.get("data_revision") != pointer["data_revision"]:
+            raise SystemExit("Price repair requires the exact observed pointer and unchanged dataset")
+        print(f"Revalidating a reported regional shard failure for pointer SHA-256 {observed}")
+    if same and current_snapshot_healthy(previous, payloads) and not repair:
         print(f"Active snapshot verified: commit={previous['commit_sha']} slot={previous['snapshot']['slot']} files={len(payloads)}")
         return
     if previous and previous.get("snapshot"):
@@ -301,7 +326,7 @@ def main():
             time.sleep(min(185, 182 - elapsed))
     if current_pointer() != previous:
         raise SystemExit("Active pointer changed before staging")
-    pointer["snapshot"] = stage_snapshot(commit, previous, payloads, token)
+    pointer["snapshot"] = stage_snapshot(commit, previous, payloads, token, pointer)
     if current_pointer() != previous:
         raise SystemExit("Active pointer changed during staging")
     remote = subprocess.check_output(["git", "ls-remote", "origin", "refs/heads/main"], cwd=ROOT, text=True).split()
