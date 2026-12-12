@@ -113,6 +113,7 @@ def bounded_read(operation, stage, deadline, *, timeout=12, delays=(2, 5)):
         "timeout", "invalid-json", "pending-evidence",
     }
     started = time.monotonic()
+    secondary_delay = 0
     for index, next_delay in enumerate((*delays, None), start=1):
         try:
             result = operation(within(deadline, timeout))
@@ -123,9 +124,10 @@ def bounded_read(operation, stage, deadline, *, timeout=12, delays=(2, 5)):
             detail = f"{stage} attempt={index} elapsed={elapsed:.1f}s {error}"
             if error.kind not in transient or next_delay is None:
                 raise RuntimeError(detail) from None
-            delay = max(next_delay, error.delay, 60 * 2 ** (index - 1) if (
-                error.kind == "secondary-rate-limit" and error.retry_after is None
-            ) else 0)
+            delay = max(next_delay, error.delay)
+            if error.kind == "secondary-rate-limit":
+                secondary_delay = max(delay, 2 * secondary_delay)
+                delay = secondary_delay
             if delay + 1 >= deadline - time.monotonic():
                 raise RuntimeError(f"{detail} time-budget no retry") from None
             print(f"{detail} retry_in={delay}s", flush=True)
