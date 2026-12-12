@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Verify a pushed price release and publish only its small EdgeOne KV pointer."""
 import base64
+from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 import hashlib
 import json
 import os
@@ -30,18 +32,54 @@ def sha(raw):
 
 
 def get(url, timeout=45, attempts=4, delay=2):
-    request = urllib.request.Request(url, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+    started = time.monotonic()
+    deadline = started + 105
+    local = url.startswith(ENDPOINT + "/api/")
+    step = "snapshot" if local and "artifact?" in url else "pointer" if local else "pinned"
     for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SystemExit(f"{step} GET budget exhausted")
+        # Refresh only the nonce. Revision, slot and byte range stay fixed.
+        target = url
+        if attempt and local and "&v=" in url:
+            target = url.rsplit("&v=", 1)[0] + "&v=" + str(time.time_ns())
+        request = urllib.request.Request(target, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+        pause = delay * 2**attempt
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with urllib.request.urlopen(request, timeout=min(timeout, remaining)) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
-            if error.code < 500 or error.code == 509 or attempt + 1 == attempts:
+            status = error.code
+            hint = (error.headers or {}).get("Retry-After")
+            if status < 500 or status == 509:
                 raise
-        except (urllib.error.URLError, TimeoutError, socket.timeout):
+            if hint:
+                try:
+                    hint = hint.strip()
+                    if hint.isascii() and hint.isdecimal():
+                        pause = max(pause, int(hint))
+                    else:
+                        until = parsedate_to_datetime(hint)
+                        if until.tzinfo is None:
+                            raise ValueError
+                        pause = max(pause, until.timestamp() - time.time())
+                except (TypeError, ValueError, OverflowError, OSError):
+                    raise SystemExit(f"{step} GET {status} invalid Retry-After") from None
+                if attempt + 1 == attempts:
+                    raise SystemExit(f"{step} GET {status} Retry-After exceeds remaining attempts") from None
             if attempt + 1 == attempts:
                 raise
-        time.sleep(delay * (attempt + 1))
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, IncompleteRead) as error:
+            status = type(error).__name__
+            if attempt + 1 == attempts:
+                raise
+        now = time.monotonic()
+        if pause >= deadline - now:
+            raise SystemExit(f"{step} GET {status} retry exceeds budget")
+        print(f"{step} GET {status} attempt={attempt+1}/{attempts} elapsed={now-started:.1f}s wait={pause:.1f}s",
+              file=sys.stderr, flush=True)
+        time.sleep(pause)
     raise RuntimeError("unreachable GET retry state")
 
 
@@ -115,7 +153,7 @@ def verify_current_snapshot(previous, payloads):
         used_chunks.update(indexes)
     for name, raw in payloads.items():
         try:
-            actual = snapshot_file(commit, slot, files[name], attempts=2)
+            actual = snapshot_file(commit, slot, files[name], attempts=4)
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 raise ActiveSnapshotDamage("Active release snapshot has a missing or wrong-revision shard: " + name) from None
@@ -227,14 +265,13 @@ def stage_snapshot(commit, previous, payloads, token, pointer):
         file = files[path]
         for attempt in range(7):
             try:
-                actual = snapshot_file(commit, slot, file)
+                actual = snapshot_file(commit, slot, file, attempts=4)
                 if len(actual) == len(raw) and sha(actual) == file["sha256"]:
                     break
             except urllib.error.HTTPError as error:
-                if error.code != 404 and (error.code < 500 or error.code == 509):
+                # Exhausted transport retries do not prove missing bytes.
+                if error.code != 404:
                     raise
-            except (urllib.error.URLError, TimeoutError):
-                pass
             if attempt == 6:
                 raise SystemExit("KV snapshot readback mismatch: " + path)
             time.sleep(11)
@@ -254,7 +291,7 @@ def stage_snapshot(commit, previous, payloads, token, pointer):
         missing = []
         for path, raw in payloads.items():
             try:
-                actual = snapshot_file(commit, slot, files[path], attempts=2)
+                actual = snapshot_file(commit, slot, files[path], attempts=4)
             except urllib.error.HTTPError as error:
                 if error.code != 404:
                     raise

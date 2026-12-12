@@ -16,6 +16,52 @@ MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
 
+class ArtifactReadTests(unittest.TestCase):
+    @mock.patch.object(MODULE.time, "sleep")
+    def test_transient_service_errors_recheck_pinned_bytes_without_repair(self, wait):
+        raw = b"complete"
+        pointer = {"commit_sha": "a" * 40, "snapshot": {"slot": "b", "files": {
+            "file": {"start": 0, "count": 1, "sha256": MODULE.sha(raw)}
+        }}}
+        errors = [urllib.error.HTTPError("https://example.test", 503, "busy", header, None)
+                  for header in ({"Retry-After": "7"}, {})]
+        with (mock.patch.object(MODULE, "current_pointer", return_value=pointer),
+              mock.patch.object(MODULE.time, "time_ns", side_effect=[101,102,103]),
+              mock.patch.object(MODULE.urllib.request, "urlopen", side_effect=errors+[Response(raw)]) as request):
+            MODULE.verify_current_snapshot(pointer, {"file": raw})
+        self.assertEqual([c.args[0] for c in wait.call_args_list], [7, 4])
+        reads = [call.args[0] for call in request.call_args_list]
+        self.assertTrue(all(r.get_method()=="GET" for r in reads))
+        self.assertEqual(len({r.full_url for r in reads}), 3)
+        self.assertEqual(len({r.full_url.split("&v=")[0] for r in reads}), 1)
+
+    def test_retry_deadline_and_hard_rejections(self):
+        for code, hint, count in ((503,"300",1),(503,None,4),(403,None,1),(429,"300",1),(509,None,1),(404,None,1)):
+            headers = {"Retry-After":hint} if hint else {}
+            failure = urllib.error.HTTPError("https://example.test", code, "busy", headers, None)
+            with (self.subTest(code=code, hint=hint), mock.patch.object(MODULE.time, "sleep"),
+                  mock.patch.object(MODULE.urllib.request, "urlopen", side_effect=failure) as request,
+                  self.assertRaises((SystemExit, urllib.error.HTTPError))):
+                MODULE.get("https://example.test")
+            self.assertEqual(request.call_count,count)
+
+    def test_http_date_and_elapsed_budget(self):
+        failure = urllib.error.HTTPError("https://example.test", 503, "busy",
+                                         {"Retry-After":"Thu, 01 Jan 1970 00:00:09 GMT"},None)
+        with (mock.patch.object(MODULE.time,"time",return_value=1),
+              mock.patch.object(MODULE.time,"sleep") as wait,
+              mock.patch.object(MODULE.urllib.request,"urlopen",side_effect=[failure,Response()])):
+            self.assertEqual(MODULE.get("https://example.test"), b"ok")
+            wait.assert_called_once_with(8)
+        with (mock.patch.object(MODULE.time,"monotonic",side_effect=[0,0,104]),
+              mock.patch.object(MODULE.time,"sleep") as wait,
+              mock.patch.object(MODULE.urllib.request,"urlopen",side_effect=TimeoutError()) as request,
+              self.assertRaises(SystemExit)):
+            MODULE.get("https://example.test")
+        wait.assert_not_called()
+        request.assert_called_once()
+
+
 class Response:
     def __init__(self, body=b"ok"):
         self.body = body
