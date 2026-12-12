@@ -124,6 +124,32 @@ class PriceHistoryTests(unittest.TestCase):
             self.assertFalse(snapshots.exists())
             self.assertEqual(source.read_bytes(), b'{"fixture":"original aggregate"}')
 
+    def test_rank_statistics_follow_their_own_samples_without_rewriting_history(self):
+        with tempfile.TemporaryDirectory() as folder:
+            snapshots, daily, series = (Path(folder) / name for name in ("snapshots", "daily", "series"))
+            for path in (snapshots, daily, series):
+                path.mkdir()
+            batches = [{"items": {"sample": {
+                "avg": avg, "avg_zero": {"avg": zero}, "avg_max": {"avg": maximum},
+            }}} for avg, zero, maximum in [(2, 2, None), (3, None, 12), (7, 4, None)]]
+            (snapshots / f"{self.date}.json").write_text(json.dumps({
+                "date": self.date, "batches": batches,
+            }), encoding="utf-8")
+            history = series / "sample.json"
+            old = {"d": "2025-01-01", "valid": 5, "avg": 3, "avg_zero": 2}
+            history.write_text(json.dumps({"slug": "sample", "days": [old]}), encoding="utf-8")
+            with patch.multiple(aggregate_daily, DAILY_DIR=daily, SNAPSHOTS_DIR=snapshots, SERIES_DIR=series):
+                day, _ = aggregate_daily.aggregate_daily(self.date, series_metadata={})
+                stored = json.loads(history.read_bytes())["days"]
+                self.assertEqual(stored[0], old)
+                row = stored[1]
+                self.assertEqual((row["avg"], row["valid"]), (4, 3))
+                self.assertEqual((row["avg_zero"], row["valid_zero"], row["std_zero"]), (3, 2, 1.41))
+                self.assertEqual((row["avg_max"], row["valid_max"], row["std_max"]), (12, 1, None))
+                original = (history.read_bytes(), Path(day).read_bytes())
+                aggregate_daily.aggregate_daily(self.date, series_metadata={})
+                self.assertEqual(original, (history.read_bytes(), Path(day).read_bytes()))
+
     def test_bad_later_series_is_detected_before_any_series_write(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

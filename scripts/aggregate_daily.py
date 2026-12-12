@@ -144,7 +144,7 @@ def aggregate_daily(date, force=False, *, series_metadata=None):
             rv = [r[key]["avg"] for r in recs
                   if r.get(key) and r[key].get("avg") is not None]
             if rv:
-                entry[key] = {"avg": round(_mean(rv), 2), "valid": len(rv)}
+                entry[key] = {"avg": round(_mean(rv), 2), "valid": len(rv), "std": _r2(_stdev(rv))}
         # 求购均价汇总(价差/市场深度统计用)
         buy_avgs = [r["buy_avg"]["avg"] for r in recs
                     if r.get("buy_avg") and r["buy_avg"].get("avg") is not None]
@@ -209,10 +209,13 @@ def plan_series(date, items, items_meta):
             "valid": entry.get("valid", 0),
         }
         # 等级拆分随系列保存(可分级物品折线图按 0级/满级 分别绘制)
-        if entry.get("avg_zero"):
-            day_entry["avg_zero"] = entry["avg_zero"]["avg"]
-        if entry.get("avg_max"):
-            day_entry["avg_max"] = entry["avg_max"]["avg"]
+        for rank in ("zero", "max"):
+            ranked = entry.get(f"avg_{rank}")
+            if ranked:
+                day_entry[f"avg_{rank}"] = ranked["avg"]
+                for metric in ("valid", "std"):
+                    if metric in ranked:
+                        day_entry[f"{metric}_{rank}"] = ranked[metric]
         if date in dates:
             continue
         if dates and date < dates[-1]:
