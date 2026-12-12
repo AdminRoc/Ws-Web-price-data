@@ -28,6 +28,7 @@ concurrency:
 jobs:
   schedule_guard:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     permissions:
       contents: read
       actions: read
@@ -75,6 +76,7 @@ jobs:
         if: ${{ github.event.inputs.publish_existing != 'true' }}
         run: |
           revision="$(git rev-parse --verify 'HEAD^{commit}')"
+          echo "Price checkout: $revision"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
       - name: 安装依赖

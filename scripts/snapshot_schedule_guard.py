@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from github_read import bounded_read, json_once, monotonic_deadline
 
 
 WORKFLOW_FILE = "fetch-snapshots.yml"
@@ -45,21 +45,17 @@ def should_run_capture(
         return True, "latest completed workflow run was not successful; allow retry"
 
     completed_at = latest_run.get("updated_at") or latest_run.get("completed_at")
-    if not completed_at:
-        return True, "latest successful run has no completion timestamp; allow capture"
-    try:
-        age = now.astimezone(timezone.utc) - parse_utc(completed_at)
-    except (TypeError, ValueError):
-        return True, "latest successful run timestamp is invalid; allow capture"
-
+    if not isinstance(completed_at, str):
+        raise ValueError("latest successful run has no completion timestamp")
+    age = now.astimezone(timezone.utc) - parse_utc(completed_at)
     if age < -timedelta(minutes=5):
-        return True, "latest completion timestamp is unexpectedly in the future; allow capture"
+        raise ValueError("latest completion timestamp is unexpectedly in the future")
     if age < min_age:
         return False, f"last fully published run is only {int(age.total_seconds() // 60)} minutes old"
     return True, f"last fully published run is at least {int(min_age.total_seconds() // 60)} minutes old"
 
 
-def api_json(url: str, token: str) -> dict:
+def api_json(url: str, token: str, deadline: float, stage: str) -> dict:
     request = Request(
         url,
         headers={
@@ -69,39 +65,65 @@ def api_json(url: str, token: str) -> dict:
             "User-Agent": "Ws-Web-price-data-schedule-guard",
         },
     )
-    with urlopen(request, timeout=20) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return bounded_read(lambda seconds: json_once(request, seconds), stage, deadline)
 
 
 def select_latest_fully_published_run(runs: list[dict], jobs_for_run) -> dict | None:
     for run in runs:
         jobs = jobs_for_run(run)
-        producer = next((job for job in jobs if job.get("name") == "fetch"), None)
-        if producer and producer.get("conclusion") == "skipped":
+        producers = [job for job in jobs if job.get("name") == "fetch"]
+        if not producers and run.get("conclusion") == "cancelled":
+            continue
+        if len(producers) != 1:
+            raise ValueError("Price workflow producer job is missing or ambiguous")
+        producer = producers[0]
+        if producer.get("conclusion") == "skipped":
             guard = next((job for job in jobs if job.get("name") == "schedule_guard"), None)
             if run.get("conclusion") == "success" and guard and guard.get("conclusion") == "success":
                 # This was an intentional freshness skip, not a new data publication.
                 continue
-        if run.get("conclusion") != "success" or not producer or producer.get("conclusion") != "success":
+        if run.get("conclusion") != "success":
             return None
+        steps = producer.get("steps")
+        if producer.get("conclusion") != "success" or not isinstance(steps, list) or any(
+            not isinstance(step, dict) for step in steps
+        ):
+            raise ValueError("Price workflow publication evidence is incomplete")
         successful_steps = {
             step.get("name")
-            for step in producer.get("steps", [])
+            for step in steps
             if step.get("conclusion") == "success"
         }
         if (REQUIRED_STEPS.issubset(successful_steps)
                 or PUBLISH_EXISTING_STEPS.issubset(successful_steps)):
             return run
-        return None
+        raise ValueError("Price workflow success is missing producer or publisher steps")
     return None
 
 
 def latest_fully_published_run(repository: str, api_url: str, token: str) -> dict | None:
-    base = f"{api_url.rstrip('/')}/repos/{repository}/actions/workflows/{WORKFLOW_FILE}"
-    runs = api_json(f"{base}/runs?status=completed&per_page=10", token).get("workflow_runs", [])
-    def jobs_for_run(run: dict) -> list[dict]:
-        runs_base = f"{api_url.rstrip('/')}/repos/{repository}/actions/runs"
-        return api_json(f"{runs_base}/{run['id']}/jobs?per_page=100", token).get("jobs", [])
+    deadline = monotonic_deadline(100)
+    base = f"{api_url.rstrip('/')}/repos/{repository}/actions"
+    document = api_json(
+        f"{base}/workflows/{WORKFLOW_FILE}/runs?status=completed&per_page=10",
+        token, deadline, "Price history",
+    )
+    runs = document.get("workflow_runs") if isinstance(document, dict) else None
+    if not isinstance(runs, list) or any(not isinstance(run, dict) for run in runs):
+        raise ValueError("GitHub Actions returned an invalid Price workflow-run list")
+
+    def jobs_for_run(run):
+        run_id, attempt = run.get("id"), run.get("run_attempt")
+        if type(run_id) is not int or type(attempt) is not int or min(run_id, attempt) < 1:
+            raise ValueError("Price history has an invalid run ID or attempt")
+        response = api_json(
+            f"{base}/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+            token, deadline, "Price attempt jobs",
+        )
+        jobs = response.get("jobs") if isinstance(response, dict) else None
+        if not isinstance(jobs, list) or any(not isinstance(job, dict) for job in jobs):
+            raise ValueError("GitHub Actions returned an invalid Price job list")
+        return jobs
 
     return select_latest_fully_published_run(runs, jobs_for_run)
 
@@ -128,20 +150,19 @@ def main() -> int:
         return 1
 
     try:
+        min_age = timedelta(minutes=int(os.environ.get("MIN_AGE_MINUTES", "90")))
+        if min_age <= timedelta(0):
+            raise ValueError("MIN_AGE_MINUTES must be positive")
         latest = latest_fully_published_run(repository, api_url, token)
-    except (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError) as error:
-        # Fail before any upstream request or data write; the next schedule/manual run can retry.
+        run_capture, reason = should_run_capture(
+            event_name, latest, datetime.now(timezone.utc), min_age, fallback_input
+        )
+    except RuntimeError as error:
+        print(f"::error::Could not verify the last published snapshot ({error})")
+        return 1
+    except (OSError, ValueError, KeyError, OverflowError) as error:
         print(f"::error::Could not verify the last published snapshot ({type(error).__name__})")
         return 1
-
-    try:
-        min_age = timedelta(minutes=int(os.environ.get("MIN_AGE_MINUTES", "90")))
-    except ValueError:
-        print("::error::MIN_AGE_MINUTES must be an integer")
-        return 1
-    run_capture, reason = should_run_capture(
-        event_name, latest, datetime.now(timezone.utc), min_age, fallback_input
-    )
     print(f"run_capture={str(run_capture).lower()} ({reason})")
     if not run_capture:
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")

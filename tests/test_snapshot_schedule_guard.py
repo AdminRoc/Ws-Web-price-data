@@ -49,11 +49,12 @@ class SnapshotScheduleGuardTests(unittest.TestCase):
         run, _ = should_run_capture("schedule", previous, NOW, WINDOW)
         self.assertTrue(run)
 
-    def test_invalid_or_future_timestamp_does_not_suppress_capture(self):
+    def test_invalid_or_future_timestamp_leaves_capture_unapproved(self):
         invalid = successful_run("not-a-timestamp")
         future = successful_run("2026-09-30T10:10:00Z")
-        self.assertTrue(should_run_capture("schedule", invalid, NOW, WINDOW)[0])
-        self.assertTrue(should_run_capture("schedule", future, NOW, WINDOW)[0])
+        for unexpected in (invalid, future, successful_run(None)):
+            with self.subTest(unexpected=unexpected), self.assertRaises(ValueError):
+                should_run_capture("schedule", unexpected, NOW, WINDOW)
 
     def test_intentional_freshness_skip_does_not_reset_publication_age(self):
         skipped = {"id": 2, "conclusion": "success", "updated_at": "2026-09-30T09:55:00Z"}
@@ -114,7 +115,7 @@ class SnapshotScheduleGuardTests(unittest.TestCase):
 
     @patch("snapshot_schedule_guard.api_json")
     def test_jobs_are_read_from_the_run_jobs_endpoint(self, api_json):
-        run = {"id": 321, "conclusion": "success", "updated_at": "2026-09-30T08:20:00Z"}
+        run = {"id": 321, "run_attempt": 2, "conclusion": "success", "updated_at": "2026-09-30T08:20:00Z"}
         steps = [
             {"name": name, "conclusion": "success"}
             for name in ("抓取全量快照", "提交并推送", "Verify and publish price raw release pointer")
@@ -127,8 +128,26 @@ class SnapshotScheduleGuardTests(unittest.TestCase):
         self.assertEqual(result, run)
         self.assertEqual(
             api_json.call_args_list[1].args[0],
-            "https://api.github.com/repos/AdminRoc/Ws-Web-price-data/actions/runs/321/jobs?per_page=100",
+            "https://api.github.com/repos/AdminRoc/Ws-Web-price-data/actions/runs/321/attempts/2/jobs?per_page=100",
         )
+
+
+    @patch("snapshot_schedule_guard.api_json")
+    def test_malformed_history_differs_from_a_verified_empty_history(self, api_json):
+        for response in ({}, {"workflow_runs": None}, {"workflow_runs": [None]}):
+            with self.subTest(response=response), self.assertRaisesRegex(ValueError, "workflow-run list"):
+                api_json.return_value = response
+                latest_fully_published_run("AdminRoc/Ws-Web-price-data", "https://api.github.com", "dummy")
+        api_json.return_value = {"workflow_runs": []}
+        self.assertIsNone(latest_fully_published_run("AdminRoc/Ws-Web-price-data", "https://api.github.com", "dummy"))
+
+    @patch("snapshot_schedule_guard.api_json")
+    def test_completed_success_without_a_valid_job_list_is_unknown(self, api_json):
+        history = {"workflow_runs": [{"id": 321, "run_attempt": 2, "conclusion": "success"}]}
+        for response in ({}, {"jobs": []}, {"jobs": [None]}):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                api_json.side_effect = [history, response]
+                latest_fully_published_run("AdminRoc/Ws-Web-price-data", "https://api.github.com", "dummy")
 
 
 if __name__ == "__main__":
