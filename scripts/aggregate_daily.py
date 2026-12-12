@@ -94,15 +94,40 @@ def save_json(path, obj):
 
 
 # ── 1. 日均价聚合(前一日)───────────────────────────────────────────────
+def closed_day_items(document, day):
+    if document.get("date") != day or not isinstance(document.get("items"), dict):
+        raise ValueError(f"Invalid historical daily items or date: {day}")
+    for slug, row in document["items"].items():
+        samples = row.get("samples") if isinstance(row, dict) else None
+        if not valid_slug(slug) or type(samples) is not int or samples < 1:
+            raise ValueError(f"Invalid daily sample count: {day} {slug}")
+        for key in ("avg", "avg_zero", "avg_max"):
+            if key != "avg" and key not in row:
+                continue
+            metric = row if key == "avg" else row[key]
+            if not isinstance(metric, dict):
+                raise ValueError(f"Invalid daily metric: {day} {slug} {key}")
+            avg, valid, std = (metric.get(field) for field in ("avg", "valid", "std"))
+            # Legacy rank aggregates contain avg and valid without a deviation.
+            if (type(avg) not in (int, float) or not math.isfinite(avg) or avg <= 0
+                    or type(valid) is not int or not 0 < valid <= samples
+                    or (std is not None and (valid == 1 or type(std) not in (int, float)
+                                             or not math.isfinite(std) or std < 0))
+                    or (valid > 1 and std is None and (key == "avg" or "std" in metric))):
+                raise ValueError(f"Invalid daily values: {day} {slug} {key}")
+    return document["items"]
+
+
 def aggregate_daily(date, force=False, *, series_metadata=None):
     """聚合指定 UTC+8 日期的全部快照批次 → data/daily/{date}.json。幂等。"""
     out_path = os.path.join(DAILY_DIR, f"{date}.json")
     previous_bytes, previous = read_json(out_path)
-    if previous is not None and not isinstance(previous.get("items"), dict):
-        raise ValueError(f"Invalid historical daily items: {out_path}")
-    if previous is not None and not force:
+    if previous is not None:
+        prior_items = closed_day_items(previous, date)
+        if force:
+            raise ValueError(f"Cannot force a new settlement for closed day {date}; review history first")
         if series_metadata is not None:
-            replace_documents(plan_series(date, previous["items"], series_metadata))
+            replace_documents(plan_series(date, prior_items, series_metadata))
         print(f"  [跳过] {date} 日均价已存在")
         return out_path, True
 
@@ -171,6 +196,7 @@ def aggregate_daily(date, force=False, *, series_metadata=None):
         },
         "items": daily_items,
     }
+    closed_day_items(doc, date)
     updates = {out_path: (previous_bytes, json_bytes(doc))}
     if series_metadata is not None:
         updates.update(plan_series(date, daily_items, series_metadata))
@@ -217,6 +243,18 @@ def plan_series(date, items, items_meta):
                     if metric in ranked:
                         day_entry[f"{metric}_{rank}"] = ranked[metric]
         if date in dates:
+            existing = days[dates.index(date)]
+            # Before ranked statistics were recorded, points had prices only.
+            # Never backfill them on retry. Compare every metric that was stored.
+            for suffix in ("", "_zero", "_max"):
+                for metric in ("avg", "valid", "std"):
+                    field = metric + suffix
+                    if suffix and metric != "avg" and field not in existing:
+                        continue
+                    if (existing.get(field) != day_entry.get(field)
+                            or isinstance(existing.get(field), bool)
+                            or (field in existing and field not in day_entry)):
+                        raise ValueError(f"Conflicting closed day {date} for {slug}: {field}")
             continue
         if dates and date < dates[-1]:
             raise ValueError(f"Late daily aggregate would alter established history: {series_path}")
@@ -234,9 +272,7 @@ def append_series(date, items_meta):
     daily = load_json(os.path.join(DAILY_DIR, f"{date}.json"))
     if daily is None:
         return 0
-    if not isinstance(daily.get("items"), dict):
-        raise ValueError(f"Invalid historical daily items: {date}")
-    updates = plan_series(date, daily["items"], items_meta)
+    updates = plan_series(date, closed_day_items(daily, date), items_meta)
     replace_documents(updates)
     if updates:
         print(f"  [系列] {date} 追加 {len(updates)} 个物品系列")
@@ -539,7 +575,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--refresh-bundle", action="store_true",
                         help="仅重建表格 bundle 与 meta(每 2h 快照后调用)")
-    parser.add_argument("--force", action="store_true", help="强制重算昨日日均价")
+    parser.add_argument("--force", action="store_true", help="仅允许未结算日，已有日均价时停止并要求复核")
     args = parser.parse_args()
 
     today = _cn_date()

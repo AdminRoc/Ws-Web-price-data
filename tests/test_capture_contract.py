@@ -150,6 +150,47 @@ class PriceHistoryTests(unittest.TestCase):
                 aggregate_daily.aggregate_daily(self.date, series_metadata={})
                 self.assertEqual(original, (history.read_bytes(), Path(day).read_bytes()))
 
+    def test_closed_day_conflicts_cannot_be_skipped_or_forced(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            day = root / f"{self.date}.json"
+            points = root / "b.json"
+            value = {"avg": 10, "samples": 3, "valid": 3, "std": 2, "avg_zero": {"avg": 9, "valid": 2, "std": 1}}
+            closed = {"date": self.date, "items": {"a": value, "b": value}}
+            point = {"d": self.date, "avg": 10, "valid": 3, "std": 2, "avg_zero": 9}
+            with patch.multiple(aggregate_daily, DAILY_DIR=root, SERIES_DIR=root):
+                for date, edit in [("2026-12-10", {}), (self.date, {"avg": 8}),
+                                   (self.date, {"avg_zero": 7}), (self.date, {"valid_zero": 3}),
+                                   (self.date, {"std_zero": 9}), (self.date, {"avg_max": 99})]:
+                    day.write_text(json.dumps(dict(closed, date=date)), encoding="utf-8")
+                    points.write_text(json.dumps({"slug": "b", "days": [{**point, **edit}]}), encoding="utf-8")
+                    original = {p: p.read_bytes() for p in root.iterdir()}
+                    with self.subTest(date=date, edit=edit), self.assertRaises(ValueError):
+                        aggregate_daily.aggregate_daily(self.date, series_metadata={})
+                    self.assertEqual(original, {p: p.read_bytes() for p in root.iterdir()})
+                with self.assertRaisesRegex(ValueError, "closed"):
+                    aggregate_daily.aggregate_daily(self.date, force=True)
+                points.write_text(json.dumps({"slug": "b", "days": [point]}), encoding="utf-8")
+                legacy = points.read_bytes()
+                aggregate_daily.aggregate_daily(self.date, series_metadata={})
+                self.assertEqual(points.read_bytes(), legacy)
+                self.assertTrue((root / "a.json").is_file())
+
+    def test_existing_daily_metrics_must_be_numeric_and_have_sample_support(self):
+        base = {"avg": 12, "valid": 2, "samples": 3, "std": 1}
+        with tempfile.TemporaryDirectory() as folder, patch.multiple(
+            aggregate_daily, DAILY_DIR=folder, SERIES_DIR=folder,
+        ):
+            day = Path(folder) / f"{self.date}.json"
+            for change in ({"avg": True}, {"avg": "12"}, {"valid": 4}, {"std": -1},
+                           {"avg_max": {"avg": 5, "valid": 0}}, {"avg_zero": {"avg": 1, "valid": 1, "std": 5}}):
+                prior = json.dumps({"date": self.date, "items": {"sample": {**base, **change}}}).encode()
+                day.write_bytes(prior)
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    aggregate_daily.aggregate_daily(self.date, series_metadata={})
+                self.assertEqual(day.read_bytes(), prior)
+                self.assertFalse((Path(folder) / "sample.json").exists())
+
     def test_bad_later_series_is_detected_before_any_series_write(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -157,10 +198,12 @@ class PriceHistoryTests(unittest.TestCase):
             good.write_text('{"slug":"a","days":[{"d":"2026-12-10","avg":8}]}', encoding="utf-8")
             bad.write_bytes(b"missing valid JSON")
             day = root / f"{self.date}.json"
-            day.write_text(json.dumps({"items": {"a": {"avg": 9}, "b": {"avg": 10}}}), encoding="utf-8")
+            day.write_text(json.dumps({"date": self.date, "items": {
+                slug: {"avg": avg, "samples": 1, "valid": 1, "std": None} for slug, avg in (("a", 9), ("b", 10))
+            }}), encoding="utf-8")
             original = {p: p.read_bytes() for p in (good, bad)}
             with patch.multiple(aggregate_daily, DAILY_DIR=folder, SERIES_DIR=folder):
-                with self.assertRaises((RuntimeError, ValueError)):
+                with self.assertRaises(json.JSONDecodeError):
                     aggregate_daily.append_series(self.date, {})
             self.assertEqual({p: p.read_bytes() for p in original}, original)
 

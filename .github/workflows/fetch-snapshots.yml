@@ -79,6 +79,10 @@ jobs:
           echo "Price checkout: $revision"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
+      - name: Verify the previous release and lazy history before collecting
+        if: ${{ github.event.inputs.publish_existing != 'true' }}
+        run: python3 scripts/build_release_manifest.py --verify
+
       - name: 安装依赖
         run: pip install aiohttp -q
 
