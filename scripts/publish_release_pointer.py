@@ -243,6 +243,36 @@ def stage_snapshot(commit, previous, payloads, token, pointer):
                     raise SystemExit("Active price pointer changed during repair")
                 for index in range(file["start"], file["start"] + file["count"]):
                     stage_chunk(index, chunks[index])
+    # EdgeOne KV is eventually consistent. A successful immediate read can
+    # precede a missing shard on a later read. Keep the old pointer throughout
+    # the propagation window, then require another complete pass.
+    for check in range(2):
+        print(f"Verifying settled candidate slot={slot} pass={check + 1}", flush=True)
+        time.sleep(65)
+        if current_pointer() != previous:
+            raise SystemExit("Active pointer changed during snapshot propagation")
+        missing = []
+        for path, raw in payloads.items():
+            try:
+                actual = snapshot_file(commit, slot, files[path], attempts=2)
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    raise
+                if check:
+                    raise SystemExit("Missing settled KV candidate file: " + path) from None
+                missing.append(path)
+                continue
+            if actual != raw:
+                raise SystemExit("Bytes differ in settled KV candidate: " + path)
+        if not missing:
+            break
+        for path in missing:
+            if current_pointer() != previous:
+                raise SystemExit("Active pointer changed before candidate repair")
+            file = files[path]
+            print(f"Rechecking individual chunks for missing candidate file: {path}", flush=True)
+            for index in range(file["start"], file["start"] + file["count"]):
+                stage_chunk(index, chunks[index])
     return layout
 
 

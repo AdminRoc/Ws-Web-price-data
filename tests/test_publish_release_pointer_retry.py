@@ -177,6 +177,44 @@ class ActiveSnapshotTests(unittest.TestCase):
 
 
 class SnapshotCapacityTests(unittest.TestCase):
+    def test_settled_404_rechecks_only_pending_chunks_then_proves_the_whole_slot(self):
+        previous = {"snapshot": {"slot": "a"}}
+        missing = urllib.error.HTTPError("https://example.test", 404, "missing", {}, None)
+        with (mock.patch.object(MODULE, "get", side_effect=[b"x", b"y", missing]),
+              mock.patch.object(MODULE, "snapshot_file", side_effect=[b"x", b"y", b"x", missing, b"x", b"y"]),
+              mock.patch.object(MODULE, "current_pointer", return_value=previous),
+              mock.patch.object(MODULE.time, "sleep") as wait,
+              mock.patch.object(MODULE.urllib.request, "urlopen", return_value=Response()) as send):
+            layout = MODULE.stage_snapshot("b" * 40, previous, {"a": b"x", "b": b"y"}, "fixture", {})
+            self.assertEqual(layout["slot"], "b")
+            self.assertEqual(wait.call_args_list, [mock.call(65), mock.call(65)])
+            self.assertEqual(send.call_count, 1)
+            self.assertIn("slot=b&start=1&count=1", send.call_args.args[0].full_url)
+
+    def test_candidate_must_still_match_after_propagation_before_switch(self):
+        previous = {"snapshot": {"slot": "a"}}
+        with (mock.patch.object(MODULE, "get", return_value=b"x"),
+              mock.patch.object(MODULE, "snapshot_file", side_effect=[b"x", b"bad"]) as read_file,
+              mock.patch.object(MODULE, "current_pointer", return_value=previous),
+              mock.patch.object(MODULE.time, "sleep") as wait,
+              mock.patch.object(MODULE.urllib.request, "urlopen") as send):
+            with self.assertRaisesRegex(SystemExit, "settled"):
+                MODULE.stage_snapshot("b" * 40, previous, {"sample": b"x"}, "fixture", {})
+            self.assertEqual(read_file.call_count, 2)
+            wait.assert_called_once_with(65)
+            send.assert_not_called()
+
+    def test_changed_pointer_during_propagation_aborts_before_switch(self):
+        previous = {"snapshot": {"slot": "a"}}
+        with (mock.patch.object(MODULE, "get", return_value=b"x"),
+              mock.patch.object(MODULE, "snapshot_file", return_value=b"x"),
+              mock.patch.object(MODULE, "current_pointer", return_value={"snapshot": {"slot": "b"}}),
+              mock.patch.object(MODULE.time, "sleep"),
+              mock.patch.object(MODULE.urllib.request, "urlopen") as send):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                MODULE.stage_snapshot("b" * 40, previous, {"sample": b"x"}, "fixture", {})
+            send.assert_not_called()
+
     def test_repeated_release_plans_reuse_two_slots_and_ignore_unused_tails(self):
         active, keys = None, set()
         for generation in range(80):
