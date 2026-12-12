@@ -18,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "AdminRoc/Ws-Web-price-data"
 MANIFEST_PATH = "release-manifest.json"
 ENDPOINT = "https://price.wfspeed.run"
+REJECTED_WRITES = (400, 401, 403, 409, 413, 429, 509)
+
+
+class ActiveSnapshotDamage(SystemExit):
+    """The active generation is stable enough to observe a missing shard or different bytes."""
 
 
 def sha(raw):
@@ -31,7 +36,7 @@ def get(url, timeout=45, attempts=4, delay=2):
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
-            if error.code < 500 or attempt + 1 == attempts:
+            if error.code < 500 or error.code == 509 or attempt + 1 == attempts:
                 raise
         except (urllib.error.URLError, TimeoutError, socket.timeout):
             if attempt + 1 == attempts:
@@ -55,19 +60,19 @@ def verify_pointer_after_write(expected, attempts=5, delay=2):
         try:
             actual = current_pointer()
         except urllib.error.HTTPError as error:
-            if error.code < 500 or attempt + 1 == attempts:
+            if error.code < 500 or error.code == 509 or attempt + 1 == attempts:
                 raise
         except (urllib.error.URLError, TimeoutError, socket.timeout):
             if attempt + 1 == attempts:
                 raise
         else:
             if actual == expected:
-                return
+                return actual
             if actual and actual.get("snapshot"):
                 snapshot = dict(actual["snapshot"])
                 snapshot.pop("switched_at", None)
                 if dict(actual, snapshot=snapshot) == expected:
-                    return
+                    return actual
         if attempt + 1 < attempts:
             time.sleep(delay * (attempt + 1))
     raise SystemExit("Price release pointer readback mismatch after bounded verification")
@@ -108,10 +113,52 @@ def verify_current_snapshot(previous, payloads):
         if indexes & used_chunks:
             raise SystemExit("Active release snapshot entries overlap: " + name)
         used_chunks.update(indexes)
-        if snapshot_file(commit, slot, file, attempts=2) != raw:
-            raise SystemExit("Active release snapshot bytes differ: " + name)
+    for name, raw in payloads.items():
+        try:
+            actual = snapshot_file(commit, slot, files[name], attempts=2)
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                raise ActiveSnapshotDamage("Active release snapshot has a missing or wrong-revision shard: " + name) from None
+            raise
+        if actual != raw:
+            raise ActiveSnapshotDamage("Active release snapshot bytes differ: " + name)
     if current_pointer() != previous:
         raise SystemExit("Active pointer changed during snapshot verification")
+
+
+def current_snapshot_healthy(previous, payloads):
+    try:
+        verify_current_snapshot(previous, payloads)
+        return True
+    except ActiveSnapshotDamage:
+        if current_pointer() != previous:
+            raise SystemExit("Active pointer changed during snapshot verification") from None
+
+    time.sleep(2)
+    try:
+        verify_current_snapshot(previous, payloads)
+        return True
+    except ActiveSnapshotDamage as error:
+        if current_pointer() != previous:
+            raise SystemExit("Active pointer changed during snapshot verification") from None
+        print(f"{error}; rebuilding the complete release in the inactive slot.", flush=True)
+        return False
+
+
+def verify_published_snapshot(expected, payloads):
+    active = verify_pointer_after_write(expected)
+    try:
+        verify_current_snapshot(active, payloads)
+        return
+    except ActiveSnapshotDamage:
+        if current_pointer() != active:
+            raise SystemExit("Active pointer changed during post-switch verification") from None
+
+    time.sleep(11)
+    try:
+        verify_current_snapshot(active, payloads)
+    except ActiveSnapshotDamage as error:
+        raise SystemExit(f"Price active snapshot readback failed after pointer publication: {error}") from None
 
 
 def stage_snapshot(commit, previous, payloads, token):
@@ -144,7 +191,7 @@ def stage_snapshot(commit, previous, payloads, token):
                 break
             except (urllib.error.URLError, TimeoutError) as error:
                 code = getattr(error, "code", None)
-                if code in (400, 401, 403, 409, 413):
+                if code in REJECTED_WRITES:
                     raise
                 print(f"Chunk {index} write response inconclusive ({code}); verifying before any retry", file=sys.stderr)
                 time.sleep(5)
@@ -165,6 +212,9 @@ def stage_snapshot(commit, previous, payloads, token):
                 actual = snapshot_file(commit, slot, file)
                 if len(actual) == len(raw) and sha(actual) == file["sha256"]:
                     break
+            except urllib.error.HTTPError as error:
+                if error.code != 404 and (error.code < 500 or error.code == 509):
+                    raise
             except (urllib.error.URLError, TimeoutError):
                 pass
             if attempt == 6:
@@ -241,8 +291,8 @@ def main():
         pointer["previous_commit_sha"] = None
 
     previous = previous
-    if previous and previous.get("snapshot") and previous.get("manifest_sha256") == pointer["manifest_sha256"]:
-        verify_current_snapshot(previous, payloads)
+    if (previous and previous.get("snapshot") and previous.get("manifest_sha256") == pointer["manifest_sha256"]
+            and current_snapshot_healthy(previous, payloads)):
         print(f"Active snapshot verified: commit={previous['commit_sha']} slot={previous['snapshot']['slot']} files={len(payloads)}")
         return
     if previous and previous.get("snapshot"):
@@ -271,9 +321,11 @@ def main():
         with urllib.request.urlopen(request, timeout=30) as response:
             response.read()
     except Exception as error:
+        if isinstance(error, urllib.error.HTTPError) and error.code in REJECTED_WRITES:
+            raise
         print("Pointer write response was inconclusive; checking readback without replay: " + type(error).__name__, file=sys.stderr)
-    verify_pointer_after_write(pointer)
-    print(f"PRICE RELEASE POINTER OK commit={commit} data_revision={pointer['data_revision']} files_checked={len(critical)}")
+    verify_published_snapshot(pointer, payloads)
+    print(f"PRICE RELEASE POINTER OK commit={commit} data_revision={pointer['data_revision']} files_checked={len(payloads)}")
 
 
 if __name__ == "__main__":
