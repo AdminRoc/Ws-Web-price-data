@@ -62,6 +62,55 @@ class ArtifactReadTests(unittest.TestCase):
         request.assert_called_once()
 
 
+class UncertainWriteTests(unittest.TestCase):
+    def test_missing_base_never_bootstraps_an_existing_site(self):
+        for previous in [None, {"snapshot":{"slot":"a"}}, {"release_id":"1","snapshot":{"slot":"a","switched_at":"bad"}}]:
+            with (self.subTest(previous=previous), mock.patch.object(MODULE.urllib.request, "urlopen") as send,
+                  mock.patch.object(MODULE.time, "sleep"), self.assertRaisesRegex(SystemExit, "active release")):
+                MODULE.stage_snapshot("c"*40, previous, {"x":b"x"}, "fixture", {})
+            send.assert_not_called()
+
+    def test_ambiguous_post_waits_for_propagation_and_checks_original_base(self):
+        for scenario in ("visible", "delayed", "absent", "changed", "retry-after", "quota", "read-failed", "reset"):
+            active = {"release_id":"17","snapshot":{"slot":"a","switched_at":0}}
+            missing = urllib.error.HTTPError("https://fixture.invalid",404,"absent",{},None)
+            busy = urllib.error.HTTPError("https://fixture.invalid",503,"busy",{"X-WFS-Stage":"chunk-write"},None)
+            reads = [missing, b"x"]
+            writes = [busy, Response()]
+            if scenario in ("delayed", "absent", "changed"):
+                reads = [missing, missing, b"x" if scenario == "delayed" else missing]
+            if scenario == "read-failed":
+                reads = [missing, TimeoutError()]
+            if scenario == "quota":
+                writes = [urllib.error.HTTPError("https://fixture.invalid",509,"quota",{},None)]
+            if scenario == "retry-after":
+                writes = [urllib.error.HTTPError("https://fixture.invalid",503,"busy",{"Retry-After":"400"},None)]
+            if scenario == "reset":
+                writes = [ConnectionResetError()]
+            with (self.subTest(scenario=scenario), mock.patch.object(MODULE, "get", side_effect=reads),
+                  mock.patch.object(MODULE, "snapshot_file", return_value=b"x"),
+                  mock.patch.object(MODULE, "current_pointer", return_value=None if scenario=="changed" else active),
+                  mock.patch.object(MODULE.time,"sleep") as wait,
+                  mock.patch.object(MODULE.urllib.request,"urlopen", side_effect=writes) as send):
+                if scenario in ("changed", "retry-after", "read-failed", "quota"):
+                    with self.assertRaises((SystemExit, TimeoutError, urllib.error.HTTPError)):
+                        MODULE.stage_snapshot("c"*40,active,{"x":b"x"},"fixture",{})
+                else:
+                    MODULE.stage_snapshot("c"*40,active,{"x":b"x"},"fixture",{})
+                self.assertEqual(send.call_count,2 if scenario=="absent" else 1)
+                self.assertEqual(send.call_args.args[0].get_header("X-wfs-base"), "a:17:0")
+                if scenario in ("delayed","absent","changed"):
+                    self.assertGreaterEqual(sum(call.args[0] for call in wait.call_args_list[:2]), 65)
+
+    def test_diagnostics_are_allowlisted_and_retry_clock_is_bounded(self):
+        self.assertEqual(MODULE.edge_stage(urllib.error.HTTPError("u",503,"busy",{"X-WFS-Stage":"private"},None)), "unmarked")
+        self.assertEqual(MODULE.edge_stage(urllib.error.HTTPError("u",503,"busy",{"X-WFS-Stage":"chunk-write"},None)), "chunk-write")
+        with mock.patch.object(MODULE.time, "time", return_value=1):
+            self.assertEqual(MODULE.retry_delay("Thu, 01 Jan 1970 00:00:09 GMT",5),8)
+        with self.assertRaises(SystemExit):
+            MODULE.retry_delay("bad", 5)
+
+
 class Response:
     def __init__(self, body=b"ok"):
         self.body = body
@@ -145,7 +194,7 @@ class ActiveSnapshotTests(unittest.TestCase):
                     for index, name in enumerate((MODULE.MANIFEST_PATH, meta_name))
                 }
                 previous = {
-                    "repository": MODULE.REPOSITORY, "data_revision": "101", "generation": "1",
+                    "repository": MODULE.REPOSITORY, "data_revision": "101", "release_id": "1",
                     "commit_sha": old_revision, "manifest_sha256": MODULE.sha(manifest_raw),
                     "snapshot": {"slot": "a", "files": files, "switched_at": 0},
                 }
@@ -224,7 +273,7 @@ class ActiveSnapshotTests(unittest.TestCase):
 
 class SnapshotCapacityTests(unittest.TestCase):
     def test_settled_404_rechecks_only_pending_chunks_then_proves_the_whole_slot(self):
-        previous = {"snapshot": {"slot": "a"}}
+        previous = {"release_id":"1", "snapshot": {"slot": "a", "switched_at": 0}}
         missing = urllib.error.HTTPError("https://example.test", 404, "missing", {}, None)
         with (mock.patch.object(MODULE, "get", side_effect=[b"x", b"y", missing]),
               mock.patch.object(MODULE, "snapshot_file", side_effect=[b"x", b"y", b"x", missing, b"x", b"y"]),
@@ -238,7 +287,7 @@ class SnapshotCapacityTests(unittest.TestCase):
             self.assertIn("slot=b&start=1&count=1", send.call_args.args[0].full_url)
 
     def test_candidate_must_still_match_after_propagation_before_switch(self):
-        previous = {"snapshot": {"slot": "a"}}
+        previous = {"release_id":"1", "snapshot": {"slot": "a", "switched_at": 0}}
         with (mock.patch.object(MODULE, "get", return_value=b"x"),
               mock.patch.object(MODULE, "snapshot_file", side_effect=[b"x", b"bad"]) as read_file,
               mock.patch.object(MODULE, "current_pointer", return_value=previous),
@@ -251,7 +300,7 @@ class SnapshotCapacityTests(unittest.TestCase):
             send.assert_not_called()
 
     def test_changed_pointer_during_propagation_aborts_before_switch(self):
-        previous = {"snapshot": {"slot": "a"}}
+        previous = {"release_id":"1", "snapshot": {"slot": "a", "switched_at": 0}}
         with (mock.patch.object(MODULE, "get", return_value=b"x"),
               mock.patch.object(MODULE, "snapshot_file", return_value=b"x"),
               mock.patch.object(MODULE, "current_pointer", return_value={"snapshot": {"slot": "b"}}),

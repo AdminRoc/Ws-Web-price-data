@@ -31,6 +31,39 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def edge_stage(error):
+    value = (getattr(error, "headers", None) or {}).get("X-WFS-Stage")
+    allowed = {"kv-read", "base-read", "chunk-body", "chunk-write", "chunk-read",
+               "chunk-decode", "chunk-ready", "pointer-write", "validate"}
+    return value if value in allowed else "unmarked"
+
+
+def retry_delay(hint, minimum):
+    if not hint:
+        return minimum
+    try:
+        hint = hint.strip()
+        if hint.isascii() and hint.isdecimal():
+            return max(minimum, int(hint))
+        until = parsedate_to_datetime(hint)
+        if until.tzinfo is None:
+            raise ValueError
+        return max(minimum, until.timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise SystemExit("Invalid Retry-After") from None
+
+
+def active_base(previous):
+    # These production sites have already cut over. A missing pointer cannot
+    # prove that slot A is safe to overwrite.
+    snapshot = (previous or {}).get("snapshot") or {}
+    generation = str((previous or {}).get("release_id", ""))
+    if (snapshot.get("slot") not in ("a", "b") or not generation.isascii() or not generation.isdecimal()
+            or type(snapshot.get("switched_at")) is not int or snapshot["switched_at"] < 0):
+        raise SystemExit("Cannot verify active release before writing")
+    return snapshot["slot"] + ":" + generation + ":" + str(snapshot["switched_at"])
+
+
 def get(url, timeout=45, attempts=4, delay=2):
     started = time.monotonic()
     deadline = started + 105
@@ -51,21 +84,14 @@ def get(url, timeout=45, attempts=4, delay=2):
                 return response.read()
         except urllib.error.HTTPError as error:
             status = error.code
+            if local and status >= 500:
+                print(f"{step} GET status={status} stage={edge_stage(error)} attempt={attempt+1}/{attempts}",
+                      file=sys.stderr, flush=True)
             hint = (error.headers or {}).get("Retry-After")
             if status < 500 or status == 509:
                 raise
             if hint:
-                try:
-                    hint = hint.strip()
-                    if hint.isascii() and hint.isdecimal():
-                        pause = max(pause, int(hint))
-                    else:
-                        until = parsedate_to_datetime(hint)
-                        if until.tzinfo is None:
-                            raise ValueError
-                        pause = max(pause, until.timestamp() - time.time())
-                except (TypeError, ValueError, OverflowError, OSError):
-                    raise SystemExit(f"{step} GET {status} invalid Retry-After") from None
+                pause = retry_delay(hint, pause)
                 if attempt + 1 == attempts:
                     raise SystemExit(f"{step} GET {status} Retry-After exceeds remaining attempts") from None
             if attempt + 1 == attempts:
@@ -228,37 +254,73 @@ def stage_snapshot(commit, previous, payloads, token, pointer):
     slot, files = layout["slot"], layout["files"]
     # Each fixed key holds a 40-byte Git revision, colon and base64 payload.
     encoded = sum(41 + 4 * ((len(chunk) + 2) // 3) for chunk in chunks)
-    print(f"KV candidate slot={slot} shards={len(chunks)}/{SLOT_CHUNKS} shard_value_bytes={encoded}")
+    print(f"KV candidate slot={slot} shards={len(chunks)}/{SLOT_CHUNKS} shard_value_bytes={encoded}", flush=True)
+
+    base = active_base(previous)
+    last_write = {}
+    writes = {}
+    recovery_wait = 0
+
+    def wait_for_readback(seconds):
+        nonlocal recovery_wait
+        if seconds > 105 or recovery_wait + seconds > 300:
+            raise SystemExit("KV write recovery budget exhausted; keep the active release")
+        recovery_wait += seconds
+        time.sleep(seconds)
 
     def stage_chunk(index, chunk):
         url = snapshot_url(commit, slot, index, 1)
-        try:
-            if get(url + "&v=" + str(time.time_ns()), attempts=4) == chunk:
-                return
-        except urllib.error.HTTPError as error:
-            if error.code != 404:
-                raise
+
+        def present():
+            try:
+                return get(url + "&v=" + str(time.time_ns()), attempts=4) == chunk
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    raise
+                return False
+
+        if present():
+            return
+        if index in last_write:
+            # A repair pass may also see a stale replica after an acknowledged PUT.
+            remaining = 65 - (time.monotonic() - last_write[index])
+            if remaining > 0:
+                wait_for_readback(remaining)
+                if present():
+                    return
+            if current_pointer() != previous:
+                raise SystemExit("Active pointer changed before shard repair")
         request = urllib.request.Request(url, data=base64.b64encode(chunk), method="POST",
-            headers={"Authorization": "Bearer " + token, "Content-Type": "text/plain"})
-        for attempt in range(3):
+            headers={"Authorization": "Bearer " + token, "Content-Type": "text/plain", "X-WFS-Base": base})
+        for attempt in range(2):
+            if writes.get(index, 0) >= 3:
+                raise SystemExit("Per-shard write budget exhausted")
+            writes[index] = writes.get(index, 0) + 1
+            started = time.monotonic()
             try:
                 with urllib.request.urlopen(request, timeout=30) as response:
                     response.read()
-                break
-            except (urllib.error.URLError, TimeoutError) as error:
+                last_write[index] = time.monotonic()
+                return
+            except (urllib.error.URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+                last_write[index] = time.monotonic()
                 code = getattr(error, "code", None)
-                if code in REJECTED_WRITES:
+                print(f"Chunk {index} POST status={code} stage={edge_stage(error)} "
+                      f"elapsed={time.monotonic()-started:.1f}s attempt={attempt+1}/2", file=sys.stderr, flush=True)
+                if code in REJECTED_WRITES or (code is not None and 400 <= code < 500):
                     raise
-                print(f"Chunk {index} write response inconclusive ({code}); verifying before any retry", file=sys.stderr)
-                time.sleep(5)
-                try:
-                    if get(url + "&v=" + str(time.time_ns()), attempts=4) == chunk:
-                        break
-                except urllib.error.HTTPError as read_error:
-                    if read_error.code != 404:
-                        raise
-                if attempt == 2 or current_pointer() != previous:
+                pause = retry_delay((getattr(error, "headers", None) or {}).get("Retry-After"), 5)
+                wait_for_readback(pause)
+                if present():
+                    return
+                # Other EdgeOne nodes can still return the old value for 60s.
+                if pause < 65:
+                    wait_for_readback(65 - pause)
+                    if present():
+                        return
+                if attempt or current_pointer() != previous:
                     raise SystemExit("KV chunk readback mismatch") from error
+
     for index, chunk in enumerate(chunks):
         stage_chunk(index, chunk)
     for path, raw in payloads.items():
@@ -406,7 +468,8 @@ def main():
     request = urllib.request.Request(
         ENDPOINT + "/api/update-kv",
         data=body,
-        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                 "X-WFS-Base": active_base(previous)},
         method="POST",
     )
     try:
@@ -415,7 +478,14 @@ def main():
     except Exception as error:
         if isinstance(error, urllib.error.HTTPError) and error.code in REJECTED_WRITES:
             raise
-        print("Pointer write response was inconclusive; checking readback without replay: " + type(error).__name__, file=sys.stderr)
+        print(f"Pointer POST unconfirmed status={getattr(error, 'code', None)} stage={edge_stage(error)}; "
+              "checking readback without replay", file=sys.stderr)
+        hint = (getattr(error, "headers", None) or {}).get("Retry-After")
+        if hint:
+            pause = retry_delay(hint, 2)
+            if pause > 105:
+                raise SystemExit("Pointer POST retry delay exceeds budget; verify active slot before recovery")
+            time.sleep(pause)
     verify_published_snapshot(pointer, payloads)
     print(f"PRICE RELEASE POINTER OK commit={commit} data_revision={pointer['data_revision']} files_checked={len(payloads)}")
 
