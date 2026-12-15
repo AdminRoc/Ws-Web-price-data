@@ -78,11 +78,77 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
     async def test_item_does_not_sleep_past_budget(self):
         self.assertEqual(await self.orders(Reply(status=429, retry_after="300"), budget=10), "SKIPPED")
 
+    async def run_queue(self, replies, budget=10, retries=4, batch_size=50):
+        log = []
+        clock = [self.now]
+        async def sleep(seconds):
+            clock[0] += seconds
+        def request(url, **kw):
+            log.append((url.rsplit("/", 1)[1], clock[0] - self.now))
+            return next(replies)
+        items = [{"slug": slug, "id": slug} for slug in ("a", "b", "c")]
+        results, failed = {}, set()
+        with (
+            patch.object(capture.time, "time", side_effect=lambda: clock[0]),
+            patch.object(capture.asyncio, "sleep", side_effect=sleep),
+            patch.object(capture.random, "random", return_value=0),
+            patch.object(capture, "MAX_RETRIES", retries),
+            patch.object(capture, "BATCH_SIZE", batch_size),
+            patch.object(capture, "RUN_TIME_BUDGET", budget),
+        ):
+            stopped = await capture.run_pass(
+                SimpleNamespace(get=request), asyncio.Semaphore(1), SimpleNamespace(wait=AsyncMock()),
+                items, {}, results, failed, 0, capture.Throttle(3), self.now,
+            )
+        return stopped, log, results, failed
+
+    async def test_long_retry_after_halts_queue_and_keeps_only_observed_items(self):
+        for status in (429, 509, 503):
+            for header in ("300", formatdate(self.now + 300, usegmt=True)):
+                for attempts in (1, 4):
+                    with self.subTest(status=status, header=header, attempts=attempts):
+                        stopped, log, results, _ = await self.run_queue(iter([
+                            Reply({"data": []}), Reply(status=status, retry_after=header), Reply({"data": []})
+                        ]), retries=attempts)
+                        self.assertEqual(log, [("a", 0), ("b", 0)])
+                        self.assertTrue(stopped)
+                        self.assertEqual(set(results), {"a"})
+                        self.assertIsNone(results["a"]["avg"])
+
+    async def test_honor_short_cooldown_before_retry_or_next_item(self):
+        for attempts in (1, 4):
+            with self.subTest(attempts=attempts):
+                stopped, log, _, _ = await self.run_queue(iter([
+                    Reply(status=503, retry_after="7"), *[Reply({"data": []}) for _ in range(3)]
+                ]), retries=attempts)
+                self.assertFalse(stopped)
+                self.assertEqual(log[1], ("b" if attempts == 1 else "a", 7))
+
+    async def test_batch_pause_precedes_the_next_request(self):
+        stopped, log, _, _ = await self.run_queue(iter([Reply({"data": []}) for _ in range(3)]), batch_size=2)
+        self.assertFalse(stopped)
+        self.assertEqual(log[-1], ("c", capture.BATCH_PAUSE_MIN))
+
+    async def test_catalog_rejects_unaffordable_delay_without_another_request(self):
+        get = unittest.mock.Mock(return_value=Reply(status=429, retry_after="300"))
+        with patch.object(capture.time, "time", return_value=self.now), self.assertRaises(TimeoutError):
+            await capture.fetch_items(SimpleNamespace(get=get), self.now + 10)
+        self.assertEqual(get.call_count, 1)
+
 
 class PriceHistoryTests(unittest.TestCase):
     date = "2026-12-11"
     timestamp = "2026-12-11T05:00:00Z"
     entry = {"sample": {"avg": 16, "count": 1, "used": 1}}
+
+    def test_no_valid_observations_must_not_create_a_new_snapshot(self):
+        with tempfile.TemporaryDirectory() as folder, patch.multiple(
+            capture, SNAPSHOTS_DIR=folder, DAILY_DIR=folder
+        ):
+            for items in ({}, {"failed": {"avg": None, "error": True}}):
+                with self.assertRaisesRegex(ValueError, "no successful"):
+                    capture.append_snapshot(self.date, items, self.timestamp, 2, len(items))
+            self.assertFalse(list(Path(folder).iterdir()))
 
     def test_unreadable_or_malformed_snapshot_preserves_exact_bytes(self):
         with (

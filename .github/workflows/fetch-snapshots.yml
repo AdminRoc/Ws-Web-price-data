@@ -58,7 +58,8 @@ jobs:
     needs: schedule_guard
     if: needs.schedule_guard.outputs.run_capture == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Allow a slower serial capture without cutting into the publication window.
+    timeout-minutes: 80
     env:
       DATA_DIR: data
       DATA_REVISION: ${{ github.run_id }}
@@ -102,6 +103,7 @@ jobs:
         if: ${{ github.event.inputs.publish_existing != 'true' }}
         run: python3 scripts/fetch_snapshots.py
         env:
+          RUN_TIME_BUDGET: "3300"  # 55 min, same rate limit and retry policy
           # Legacy read-only compatibility until the one-time plaintext migration finishes.
           PRICE_DATA_SECRET: ${{ secrets.PRICE_DATA_SECRET }}
 

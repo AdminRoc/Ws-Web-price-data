@@ -24,7 +24,7 @@
   - Retry-After 优先(429/509 按响应头等待);
   - 本地指数退避封顶 30s;服务器要求更久时完整等待;单物品最多 4 次尝试;
   - 自适应限速:滚动窗口失败率 >50% 时自动加大请求间隔,恢复后回落;
-  - 总时间预算 RUN_TIME_BUDGET:到期中断本批,提交已抓到的部分批次(宁可部分,不可空跑);
+  - 总时间预算 RUN_TIME_BUDGET:到期或退避时间不足时停止整批,仅在有有效观测时保存;
   - 未抓到的物品不写入批次(由聚合侧按实际样本统计)。
 
 时区(用户要求精准换算):
@@ -328,10 +328,13 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
                         continue
                     if r.status != 200:
                         throttle.record(False)
-                        if attempt < MAX_RETRIES - 1:
+                        # A server delay also applies to the next item after the
+                        # final attempt, e.g. 503 with Retry-After.
+                        if attempt < MAX_RETRIES - 1 or r.headers.get("Retry-After"):
                             if not await retry_wait(max(1 + random.random(), _backoff(0, r)), deadline):
                                 return slug, "SKIPPED"
-                            continue
+                            if attempt < MAX_RETRIES - 1:
+                                continue
                         return slug, "ERROR"
                     orders = order_rows(await r.json(content_type=None), item_id, max_rank)
                     result = calc_avg(orders)
@@ -362,41 +365,38 @@ async def run_pass(session, sem, limiter, tasks, max_ranks, results, failed, rou
     if not pending:
         return False
     deadline = t0 + RUN_TIME_BUDGET
-    tasks_ = [asyncio.ensure_future(
-        fetch_item(session, sem, limiter, item, max_ranks.get(item['slug'], 0), throttle, deadline))
-        for item in pending]
     done_count = 0
     failed.clear()
     timed_out = False
-    remaining = list(tasks_)
-    while remaining:
-        now = time.time()
-        if now > deadline:
+    # Keep one request in flight. Scheduling all items in advance lets the
+    # semaphore start a new request before we see SKIPPED or a batch pause.
+    for item in pending:
+        if time.time() >= deadline:
             timed_out = True
             break
-        done, remaining = await asyncio.wait(
-            remaining, timeout=max(0.1, deadline - now),
-            return_when=asyncio.FIRST_COMPLETED)
-        for t in done:
-            done_count += 1
-            slug, result = t.result()   # fetch_slug 内部全捕获,不会抛异常
-            if result == "ERROR":
-                failed.add(slug)
-                continue
-            if result == "SKIPPED":
-                continue
+        slug, result = await fetch_item(
+            session, sem, limiter, item, max_ranks.get(item["slug"], 0), throttle, deadline
+        )
+        if result == "SKIPPED":
+            timed_out = True
+            break
+        done_count += 1
+        if result == "ERROR":
+            failed.add(slug)
+        else:
             results[slug] = result
-            if done_count % PROGRESS_EVERY == 0:
-                elapsed = time.time() - t0
-                print(f"  [进度 {done_count}/{len(pending)}] 耗时 {elapsed/60:.1f} 分钟,"
-                      f"失败 {len(failed)},当前间隔 {throttle.cur_delay:.2f}s", flush=True)
-            if done_count % BATCH_SIZE == 0 and done_count < len(pending):
-                await asyncio.sleep(BATCH_PAUSE_MIN + random.random() * (BATCH_PAUSE_MAX - BATCH_PAUSE_MIN))
+        if done_count % PROGRESS_EVERY == 0:
+            elapsed = time.time() - t0
+            print(f"  [进度 {done_count}/{len(pending)}] 耗时 {elapsed/60:.1f} 分钟,"
+                  f"失败 {len(failed)},当前间隔 {throttle.cur_delay:.2f}s", flush=True)
+        if done_count % BATCH_SIZE == 0 and done_count < len(pending):
+            pause = BATCH_PAUSE_MIN + random.random() * (BATCH_PAUSE_MAX - BATCH_PAUSE_MIN)
+            if not await retry_wait(pause, deadline):
+                timed_out = True
+                break
     if timed_out:
-        for t in remaining:
-            t.cancel()
-        await asyncio.gather(*remaining, return_exceptions=True)
-        print(f"  ⏰ 超过 {RUN_TIME_BUDGET/60:.0f} 分钟预算,中断本轮,提交部分批次", flush=True)
+        print(f"  采集预算耗尽或不足以完成退避，停止余下请求和补跑，"
+              f"剩余预算 {max(0, deadline - time.time()):.1f} 秒", flush=True)
     print(f"  第{round_no}轮:完成 {done_count},失败 {len(failed)}"
           + (f",补跑剩余 {len(failed)}" if failed else ""), flush=True)
     return timed_out
@@ -415,6 +415,8 @@ def snapshot_batches(path, date):
 
 
 def plan_snapshot(date, batch_items, generated, planned_items, error_items):
+    if not any(not row.get("error") for row in batch_items.values()):
+        raise ValueError("Price capture has no successful observations, preserving the previous release")
     path = Path(SNAPSHOTS_DIR) / f"{date}.json"
     timestamp = datetime.strptime(generated, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     if timestamp.astimezone(TZ_CN).date().isoformat() != date:
@@ -549,6 +551,10 @@ async def main():
         if slug in results:
             batch_items[slug] = results[slug]
     error_items = sum(1 for value in results.values() if value.get("error"))
+    if len(batch_items) != len(items) or error_items:
+        print(f"::warning::Price partial capture: planned={len(items)} "
+              f"successful={len(batch_items) - error_items} errors={error_items} "
+              f"missing={len(items) - len(batch_items)}. Not a complete Item baseline.", flush=True)
     path, before, snapshot = plan_snapshot(date, batch_items, generated, len(items), error_items)
     if snapshot is None:
         print("  同批数据已保存，保持历史、目录和身份字节", flush=True)
