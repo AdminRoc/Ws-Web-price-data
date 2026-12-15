@@ -1,7 +1,7 @@
 name: 抓取快照并聚合日均价
 
 # 由 Core Worker 按全局串行队列最短每 4 小时调度；同一
-# 90 分钟完整抓取+PRICE_KV读回成功门槛仍保护重复采样；普通手动 workflow_dispatch 仍可运行。
+# 已核验发布的批次（含部分采样）受 90 分钟去重保护；普通手动 workflow_dispatch 仍可运行。
 #   1) 抓取全量均价快照 → 追加进当日批次文件 data/snapshots/YYYY-MM-DD.json
 #   2) 聚合前一日(UTC+8)日均价 → data/daily/ + data/series/(幂等,每天只会真正聚合一次)
 #   3) 重建表格 bundle(data/table/latest.json,含今日临时均价与预测)+ meta
@@ -97,7 +97,9 @@ jobs:
         run: python3 -m unittest discover -s tests -p 'test_fetch_snapshot_retry_after.py' -v
 
       - name: Test the capture and history write contract
-        run: python3 -m unittest discover -s tests -p 'test_capture_contract.py' -v
+        run: |
+          python3 -m unittest discover -s tests -p 'test_capture*.py' -v
+          python3 -m unittest discover -s tests -p 'test_snapshot_schedule_guard.py' -v
 
       - name: 抓取全量快照
         if: ${{ github.event.inputs.publish_existing != 'true' }}
@@ -123,6 +125,11 @@ jobs:
       - name: Build release manifest and lazy history indexes
         if: ${{ github.event.inputs.publish_existing != 'true' }}
         run: python3 scripts/build_release_manifest.py
+
+      - name: Verify Price capture coverage
+        id: coverage
+        if: ${{ github.event.inputs.publish_existing != 'true' }}
+        run: python3 scripts/capture_quality.py
 
       - name: Verify committed release manifest
         if: ${{ github.event.inputs.publish_existing == 'true' }}
@@ -162,7 +169,10 @@ jobs:
       - name: 提交并推送
         id: commit
         if: ${{ github.event.inputs.publish_existing != 'true' }}
+        env:
+          EXPECTED_COMPLETE: ${{ steps.coverage.outputs.complete }}
         run: |
+          [[ "$EXPECTED_COMPLETE" == true || "$EXPECTED_COMPLETE" == false ]] || exit 1
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/
@@ -184,6 +194,7 @@ jobs:
               exit 1
             fi
             python3 scripts/build_release_manifest.py --verify
+            python3 scripts/capture_quality.py
             sleep "$(( (RANDOM % 4) + 2 ))"
           done
           exit 1
@@ -192,3 +203,12 @@ jobs:
         env:
           KV_WRITE_TOKEN: ${{ secrets.KV_WRITE_TOKEN }}
         run: python3 scripts/publish_release_pointer.py
+
+      # Keep valid history and distinguish coverage failure from a failed KV write.
+      - name: Report incomplete Price capture
+        if: ${{ success() && github.event.inputs.publish_existing != 'true' && steps.coverage.outputs.complete != 'true' }}
+        env:
+          COUNTS: ${{ steps.coverage.outputs.counts }}
+        run: |
+          echo "::error::Incomplete Price capture ($COUNTS). History published and verified. Do not rerun this batch."
+          exit 1

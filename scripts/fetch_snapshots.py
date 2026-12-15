@@ -37,7 +37,6 @@
   - MAX_RPS   默认 3.0(wfm-docs 限速,不建议调高)
 """
 import asyncio
-import hashlib
 import json
 import math
 import os
@@ -50,6 +49,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 from pathlib import Path
 
+from capture_quality import sample_digest
 from history_files import json_bytes, read_bytes, read_json, replace_documents
 
 from item_identity import (
@@ -305,7 +305,7 @@ async def fetch_items(session, deadline=None):
 
 
 async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
-    """单物品抓取:返回 (slug, 结果) / (slug, "ERROR") / (slug, "SKIPPED")。
+    """ERROR 可继续下一件，ERROR_STOP 表示请求失败且须停止，SKIPPED 表示尚未请求。
     每次请求发起前经 RateLimiter 限速(≤3 req/s);尝试前检查总截止时间(deadline)。"""
     slug = item['slug']
     item_id = str(item["id"])
@@ -313,18 +313,18 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
     async with sem:
         for attempt in range(MAX_RETRIES):
             if time.time() >= deadline:
-                return slug, "SKIPPED"
+                return slug, "ERROR_STOP" if attempt else "SKIPPED"
             try:
                 await limiter.wait()   # wfm-docs:公共 API ≤3 req/s
                 remaining = deadline - time.time()
                 if remaining <= 0:
-                    return slug, "SKIPPED"
+                    return slug, "ERROR_STOP" if attempt else "SKIPPED"
                 async with session.get(url, headers=HEADERS,
                                        timeout=aiohttp.ClientTimeout(total=min(20, remaining))) as r:
                     if r.status in (429, 509):
                         throttle.record(False)
                         if not await retry_wait(_backoff(attempt, r), deadline):
-                            return slug, "SKIPPED"
+                            return slug, "ERROR_STOP"
                         continue
                     if r.status != 200:
                         throttle.record(False)
@@ -332,7 +332,7 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
                         # final attempt, e.g. 503 with Retry-After.
                         if attempt < MAX_RETRIES - 1 or r.headers.get("Retry-After"):
                             if not await retry_wait(max(1 + random.random(), _backoff(0, r)), deadline):
-                                return slug, "SKIPPED"
+                                return slug, "ERROR_STOP"
                             if attempt < MAX_RETRIES - 1:
                                 continue
                         return slug, "ERROR"
@@ -354,7 +354,7 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
             except Exception:
                 throttle.record(False)
                 if attempt < MAX_RETRIES - 1 and not await retry_wait(0.5 + random.random(), deadline):
-                    return slug, "SKIPPED"
+                    return slug, "ERROR_STOP"
     return slug, "ERROR"
 
 
@@ -366,7 +366,7 @@ async def run_pass(session, sem, limiter, tasks, max_ranks, results, failed, rou
         return False
     deadline = t0 + RUN_TIME_BUDGET
     done_count = 0
-    failed.clear()
+    # On retry, preserve each earlier failure until a successful observation replaces it.
     timed_out = False
     # Keep one request in flight. Scheduling all items in advance lets the
     # semaphore start a new request before we see SKIPPED or a batch pause.
@@ -377,13 +377,16 @@ async def run_pass(session, sem, limiter, tasks, max_ranks, results, failed, rou
         slug, result = await fetch_item(
             session, sem, limiter, item, max_ranks.get(item["slug"], 0), throttle, deadline
         )
-        if result == "SKIPPED":
+        if result in ("ERROR_STOP", "SKIPPED"):
+            if result == "ERROR_STOP":
+                failed.add(slug)
             timed_out = True
             break
         done_count += 1
         if result == "ERROR":
             failed.add(slug)
         else:
+            failed.discard(slug)
             results[slug] = result
         if done_count % PROGRESS_EVERY == 0:
             elapsed = time.time() - t0
@@ -425,8 +428,7 @@ def plan_snapshot(date, batch_items, generated, planned_items, error_items):
     batches = data["batches"]
     batch = {"time": generated, "planned_items": planned_items, "captured_items": len(batch_items),
              "error_items": error_items, "items": batch_items}
-    sample_sha256 = hashlib.sha256(json.dumps(batch, sort_keys=True, ensure_ascii=False,
-                                             allow_nan=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    sample_sha256 = sample_digest(batch)
     explicit = os.environ.get("GITHUB_RUN_ID") or os.environ.get("PRICE_CAPTURE_ID")
     batch_id = (("github:" if os.environ.get("GITHUB_RUN_ID") else "local:") + explicit
                 if explicit else "sample:" + sample_sha256)
@@ -475,6 +477,13 @@ def items_manifest(items_meta):
 
 
 async def main():
+    # Re-running a failed reporting/publish step must not resample an existing batch.
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    if run_id:
+        for path in Path(SNAPSHOTS_DIR).glob("*.json"):
+            batches = snapshot_batches(path, path.stem)[1]["batches"]
+            if any(batch.get("batch_id") == "github:" + run_id for batch in batches):
+                raise ValueError("Price run already recorded. Verify publication before considering publish_existing.")
     if MAX_ITEMS <= 0:
         startup = random.randint(0, STARTUP_JITTER_MAX)
         if startup > 0:
@@ -540,7 +549,8 @@ async def main():
 
     has_avg = sum(1 for v in results.values() if v.get("avg"))
     elapsed = time.time() - t0
-    print(f"抓取完成!有均价:{has_avg}  共:{len(results)}/{len(slugs)}  耗时:{elapsed / 60:.1f} 分钟", flush=True)
+    print(f"采集结束，成功 {len(results) - len(failed)}/{len(slugs)}，有卖价 {has_avg}，"
+          f"失败 {len(failed)}，未采 {len(slugs) - len(results)}，耗时 {elapsed / 60:.1f} 分钟", flush=True)
 
     captured_at = datetime.now(timezone.utc)
     date = captured_at.astimezone(TZ_CN).date().isoformat()

@@ -96,6 +96,21 @@ class SnapshotScheduleGuardTests(unittest.TestCase):
         )
         self.assertIsNone(result)
 
+    def test_only_verified_partial_publications_keep_the_cooldown(self):
+        failed = {"conclusion": "failure", "updated_at": "2026-09-30T09:55:00Z"}
+        steps = [{"name": name, "conclusion": "success"} for name in (
+            "抓取全量快照", "Verify Price capture coverage", "提交并推送",
+            "Verify and publish price raw release pointer")]
+        steps.append({"name": "Report incomplete Price capture", "conclusion": "failure"})
+        jobs = [{"name": "fetch", "conclusion": "failure", "steps": steps}]
+        result = select_latest_fully_published_run([failed], lambda run: jobs)
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertFalse(should_run_capture("workflow_dispatch", result, NOW, WINDOW, True)[0])
+        self.assertTrue(should_run_capture("schedule", result, NOW + WINDOW, WINDOW)[0])
+        for step in steps:
+            with self.subTest(step=step["name"]), patch.dict(step, {"conclusion": "skipped"}):
+                self.assertIsNone(select_latest_fully_published_run([failed], lambda run: jobs))
+
     def test_successful_publish_existing_run_counts_as_a_publication(self):
         run = {"id": 3, "conclusion": "success", "updated_at": "2026-09-30T09:40:00Z"}
         jobs = {

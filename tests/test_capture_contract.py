@@ -40,6 +40,19 @@ class Reply:
 
 
 class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rerun_of_saved_batch_stops_before_catalog_or_wait(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(capture, "SNAPSHOTS_DIR", tmp), \
+                patch.dict(capture.os.environ, {"GITHUB_RUN_ID": "777"}), \
+                patch.object(capture, "fetch_items", new_callable=AsyncMock) as fetch, \
+                patch.object(capture.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            Path(tmp, "2026-12-15.json").write_text(json.dumps({
+                "date": "2026-12-15", "batches": [
+                    {"items": {}, "time": "2026-12-15T09:12:00Z", "batch_id": "github:777"}]}))
+            with self.assertRaisesRegex(ValueError, "already recorded"):
+                await capture.main()
+            fetch.assert_not_called()
+            sleep.assert_not_called()
+
     now = 1800000000
 
     async def orders(self, reply, budget=1000):
@@ -76,9 +89,9 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
                 delay.assert_awaited_once_with(300)
 
     async def test_item_does_not_sleep_past_budget(self):
-        self.assertEqual(await self.orders(Reply(status=429, retry_after="300"), budget=10), "SKIPPED")
+        self.assertEqual(await self.orders(Reply(status=429, retry_after="300"), budget=10), "ERROR_STOP")
 
-    async def run_queue(self, replies, budget=10, retries=4, batch_size=50):
+    async def run_queue(self, replies, budget=10, retries=4, batch_size=50, retry=False):
         log = []
         clock = [self.now]
         async def sleep(seconds):
@@ -87,7 +100,7 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
             log.append((url.rsplit("/", 1)[1], clock[0] - self.now))
             return next(replies)
         items = [{"slug": slug, "id": slug} for slug in ("a", "b", "c")]
-        results, failed = {}, set()
+        results, failed = {}, ({"a", "b", "c"} if retry else set())
         with (
             patch.object(capture.time, "time", side_effect=lambda: clock[0]),
             patch.object(capture.asyncio, "sleep", side_effect=sleep),
@@ -98,7 +111,7 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
         ):
             stopped = await capture.run_pass(
                 SimpleNamespace(get=request), asyncio.Semaphore(1), SimpleNamespace(wait=AsyncMock()),
-                items, {}, results, failed, 0, capture.Throttle(3), self.now,
+                items, {}, results, failed, int(retry), capture.Throttle(3), self.now,
             )
         return stopped, log, results, failed
 
@@ -107,13 +120,28 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
             for header in ("300", formatdate(self.now + 300, usegmt=True)):
                 for attempts in (1, 4):
                     with self.subTest(status=status, header=header, attempts=attempts):
-                        stopped, log, results, _ = await self.run_queue(iter([
+                        stopped, log, results, failed = await self.run_queue(iter([
                             Reply({"data": []}), Reply(status=status, retry_after=header), Reply({"data": []})
                         ]), retries=attempts)
                         self.assertEqual(log, [("a", 0), ("b", 0)])
                         self.assertTrue(stopped)
                         self.assertEqual(set(results), {"a"})
+                        self.assertEqual(failed, {"b"})
                         self.assertIsNone(results["a"]["avg"])
+
+    async def test_retry_cut_short_preserves_failures_and_removes_recovered_item(self):
+        stopped, log, results, failed = await self.run_queue(iter([
+            Reply({"data": []}), Reply(status=429, retry_after="300")
+        ]), retry=True)
+        self.assertTrue(stopped)
+        self.assertEqual(log, [("a", 0), ("b", 0)])
+        self.assertEqual(set(results), {"a"})
+        self.assertEqual(failed, {"b", "c"})
+
+    async def test_no_remaining_budget_does_not_invent_failures(self):
+        self.assertEqual(await self.run_queue(iter([]), budget=0), (True, [], {}, set()))
+        self.assertEqual(await self.run_queue(iter([]), budget=0, retry=True),
+                         (True, [], {}, {"a", "b", "c"}))
 
     async def test_honor_short_cooldown_before_retry_or_next_item(self):
         for attempts in (1, 4):

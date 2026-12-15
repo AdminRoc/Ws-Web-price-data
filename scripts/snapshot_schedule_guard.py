@@ -41,7 +41,7 @@ def should_run_capture(
         return True, f"{event_name} run: freshness gate does not suppress manual dispatches"
     if latest_run is None:
         return True, "no completed workflow run found; allow scheduled capture"
-    if latest_run.get("conclusion") != "success":
+    if latest_run.get("conclusion") != "success" and not latest_run.get("partial_publication"):
         return True, "latest completed workflow run was not successful; allow retry"
 
     completed_at = latest_run.get("updated_at") or latest_run.get("completed_at")
@@ -50,9 +50,10 @@ def should_run_capture(
     age = now.astimezone(timezone.utc) - parse_utc(completed_at)
     if age < -timedelta(minutes=5):
         raise ValueError("latest completion timestamp is unexpectedly in the future")
+    label = "published partial capture" if latest_run.get("partial_publication") else "fully published run"
     if age < min_age:
-        return False, f"last fully published run is only {int(age.total_seconds() // 60)} minutes old"
-    return True, f"last fully published run is at least {int(min_age.total_seconds() // 60)} minutes old"
+        return False, f"last {label} is only {int(age.total_seconds() // 60)} minutes old"
+    return True, f"last {label} is at least {int(min_age.total_seconds() // 60)} minutes old"
 
 
 def api_json(url: str, token: str, deadline: float, stage: str) -> dict:
@@ -82,6 +83,17 @@ def select_latest_fully_published_run(runs: list[dict], jobs_for_run) -> dict | 
             if run.get("conclusion") == "success" and guard and guard.get("conclusion") == "success":
                 # This was an intentional freshness skip, not a new data publication.
                 continue
+        # A verified release can contain partial history. Keep its cooldown without
+        # turning the failed coverage verdict into a successful capture.
+        if run.get("conclusion") == "failure" and producer.get("conclusion") == "failure":
+            steps = producer.get("steps", [])
+            if not isinstance(steps, list) or any(not isinstance(s, dict) for s in steps):
+                raise ValueError("Invalid steps for failed Price workflow")
+            passed = {s.get("name") for s in steps if s.get("conclusion") == "success"}
+            failed = [s.get("name") for s in steps if s.get("conclusion") == "failure"]
+            if (failed == ["Report incomplete Price capture"]
+                    and (REQUIRED_STEPS | {"Verify Price capture coverage"}) <= passed):
+                return {**run, "partial_publication": True}
         if run.get("conclusion") != "success":
             return None
         steps = producer.get("steps")
