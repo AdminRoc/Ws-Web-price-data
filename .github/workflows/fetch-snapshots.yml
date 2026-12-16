@@ -1,4 +1,5 @@
 name: 抓取快照并聚合日均价
+run-name: 抓取快照并聚合日均价 ${{ inputs.publish_existing && '[publish-only]' || inputs.cf_schedule_fallback && '[cf-scheduler]' || '[manual]' }}
 
 # 由 Core Worker 按全局串行队列最短每 4 小时调度；同一
 # 已核验发布的批次（含部分采样）受 90 分钟去重保护；普通手动 workflow_dispatch 仍可运行。
