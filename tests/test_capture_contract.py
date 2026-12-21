@@ -285,6 +285,48 @@ class PriceHistoryTests(unittest.TestCase):
                 self.assertEqual(day.read_bytes(), prior)
                 self.assertFalse((Path(folder) / "sample.json").exists())
 
+    def test_caustic_names_follow_id_and_refresh_series_without_repricing(self):
+        self.assertEqual(len(capture._CAUSTIC_NAMES), 7)
+        for item_id, (old, new, zh, current, *extra) in capture._CAUSTIC_NAMES.items():
+            for name in (old, new):
+                entry = {"id": item_id, "slug": "sample", "i18n": {"en": {"name": name}, "zh-hans": {"name": zh}}}
+                meta = capture._item_meta(entry)
+                self.assertEqual((meta["name"], meta["name_zh"]), (new, current))
+                self.assertEqual(meta["search_aliases"], [old, zh, *extra])
+                self.assertNotIn("search_aliases", capture._item_meta(dict(entry, id="different")))
+                self.assertNotIn("search_aliases", capture._item_meta(dict(entry, i18n={"en":{"name":"Future Title"}})))
+            with tempfile.TemporaryDirectory() as folder, patch.object(aggregate_daily, "SERIES_DIR", folder):
+                path = Path(folder) / "sample.json"
+                point = {"avg": 15, "valid": 2, "std": 1}
+                history = [{"d": self.date, **point}]
+                path.write_text(json.dumps({"slug":"sample","name":old,"name_zh":zh,"days":history}))
+                plan = lambda: aggregate_daily.plan_series(self.date, {"sample":point}, {"sample":meta})
+                aggregate_daily.replace_documents(plan())
+                saved = json.loads(path.read_bytes())
+                self.assertEqual((saved["name"], saved["name_zh"], saved["days"]), (new, current, history))
+                self.assertEqual(plan(), {})
+
+    def test_reviewed_catalogue_names_and_swapped_sensate_titles(self):
+        self.assertEqual(len(capture._CATALOGUE_TITLES), 18)
+        for item_id, (old, new, zh, current) in capture._CATALOGUE_TITLES.items():
+            for en in (old, new):
+                entry = {"id":item_id, "slug":"changed_slug", "i18n":{"en":{"name":en}, "zh-hans":{"name":zh}}}
+                meta = capture._item_meta(entry)
+                self.assertEqual((meta["name"], meta["name_zh"]), (new, current))
+                self.assertNotIn("search_aliases", capture._item_meta(dict(entry, id="unrelated")))
+                if new in ("Sensate Shell", "Sensate Rounds"):
+                    self.assertEqual(meta["search_aliases"], [])
+                else:
+                    self.assertIn(zh, meta["search_aliases"])
+                if old != new:
+                    self.assertIn(old, meta["search_aliases"])
+
+    def test_prefer_another_current_title_over_a_market_alias(self):
+        records = {"a": {"name":"A", "search_aliases":["Old", "旧名", "别名"]},
+                   "b": {"name":"OLD", "name_zh":"旧名"}}
+        capture._remove_name_collisions(records)
+        self.assertEqual(records["a"]["search_aliases"], ["别名"])
+
     def test_bad_later_series_is_detected_before_any_series_write(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

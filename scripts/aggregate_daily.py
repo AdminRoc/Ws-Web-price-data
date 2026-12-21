@@ -213,8 +213,8 @@ def plan_series(date, items, items_meta):
             raise ValueError(f"Invalid historical series slug: {slug!r}")
         series_path = os.path.join(SERIES_DIR, f"{slug}.json")
         before, series = read_json(series_path)
+        meta = (items_meta or {}).get(slug) or {}
         if series is None:
-            meta = (items_meta or {}).get(slug) or {}
             series = {
                 "slug": slug,
                 "name": meta.get("name") or slug,
@@ -225,6 +225,15 @@ def plan_series(date, items, items_meta):
         days = series.get("days")
         if series.get("slug") != slug or not isinstance(days, list):
             raise ValueError(f"Invalid historical series: {series_path}")
+        # A stable slug can acquire a new title without a history rekey.
+        # Update labels on append and on idempotent replay, never old prices.
+        renamed = False
+        if "search_aliases" in meta and not meta.get("wm_deleted"):
+            for field in ("name", "name_zh"):
+                label = meta.get(field)
+                if isinstance(label, str) and label.strip() and label != slug and label != series.get(field):
+                    series[field] = label
+                    renamed = True
         dates = [day.get("d") if isinstance(day, dict) else None for day in days]
         if any(not isinstance(day, str) for day in dates) or sorted(set(dates)) != dates:
             raise ValueError(f"Invalid or repeated dates in historical series: {series_path}")
@@ -255,6 +264,8 @@ def plan_series(date, items, items_meta):
                             or isinstance(existing.get(field), bool)
                             or (field in existing and field not in day_entry)):
                         raise ValueError(f"Conflicting closed day {date} for {slug}: {field}")
+            if renamed:
+                updates[series_path] = (before, json_bytes(series))
             continue
         if dates and date < dates[-1]:
             raise ValueError(f"Late daily aggregate would alter established history: {series_path}")

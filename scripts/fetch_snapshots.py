@@ -218,12 +218,60 @@ def _category(tags):
     return (list_tags[0] if list_tags else "other") or "other"
 
 
+# Tau 45.0.2 and DE Public Export. Only apply to the same market ID
+# and a known English spelling. Never derive the slug from a title.
+_CAUSTIC_NAMES = {
+    '6b199c1d093df71c914b40cf': ('Caustic Trigger', 'Caustic Induction', '腐蚀扳机', '腐蚀感应'),
+    '6b199c2d093df71c914b40d1': ('Caustic Ravage', 'Caustic Ruinate', '腐蚀破灭', '腐蚀毁灭'),
+    '6b199c66093df71c914b40d3': ('Caustic Scope', 'Caustic Fortuity', '腐蚀瞄具', '腐蚀巧合'),
+    '6b199c74093df71c914b40d5': ('Caustic Reach', 'Caustic Span', '腐蚀剑风', '腐蚀跨度'),
+    '6b199c81093df71c914b40d7': ('Caustic Furor', 'Caustic Bloodlust', '腐蚀狂怒', '腐蚀嗜血'),
+    '6b199c92093df71c914b40d9': ('Caustic Edge', 'Caustic Severity', '腐蚀刃缘', '腐蚀威厉'),
+    '6b199ca1093df71c914b40db': ('Caustic Ammo Chain', 'Caustic Barillet', '腐蚀弹链', '腐蚀性弹鼓', '腐蚀弹鼓'),
+}
+
+
+# Reviewed against WM ID + gameRef and DE exports, 2026-12-21.
+# Search labels never participate in price history identity.
+_CATALOGUE_TITLES = {
+    '6672377c8ba7c81b70d02ca6': ('Ambulas Arena Simulacrum', 'Ambulas Arena Simulacrum', 'Ambulas 竞技场幻影装置', '智踱恐鸟竞技场幻影装置'),
+    '6b1993cd093df71c914b4079': ('Arcane Excision', 'Arcane Excision', '赋能·剔除', '赋能·切除'),
+    '6b199307093df71c914b4077': ('Arcane Transposition', 'Arcane Transposition', '赋能·移位', '赋能·转化'),
+    '6b199bb9093df71c914b40c5': ('Crack Shot', 'Crack Shot', '精准射手', '神准射手'),
+    '60896629ea93740269271781': ('Deimos Heart Scene', 'Deimos Heart Scene', '火卫二之“心”场景', '火卫二之"心"场景'),
+    '5d322d0f74bdad027da4d06e': ("Gas City Alad's Laboratory Scene", "Gas City Alad's Laboratory Scene", '集气城市 Alad 的实验室场景', '集气城市阿拉德的实验室场景'),
+    '57dbdc825e334907aa8edb65': ('Itzal Harness Blueprint', 'Itzal Harness', '刺影 外甲 蓝图', '刺影 外甲'),
+    '57dbdc825e334907aa8edb63': ('Itzal Systems Blueprint', 'Itzal Systems', '刺影 系统 蓝图', '刺影 系统'),
+    '57dbdc825e334907aa8edb64': ('Itzal Wings Blueprint', 'Itzal Wings', '刺影 机翼 蓝图', '刺影 机翼'),
+    '6ab3f65d626e0c6df7f6c9f5': ("Melica's Laboratory Scene", "Melica's Laboratory Scene", '梅丽卡的实验室场景', '梅利卡的实验室场景'),
+    '54d4c727e77989281cc7d753': ('Mutalist Alad V Assassinate (Key)', 'Mutalist Alad V Assassinate (Key)', '异融 Alad V 刺杀 （钥匙）', '异融阿拉德 V 刺杀 （钥匙）'),
+    '54d4c752e77989282cc8b0a0': ('Mutalist Alad V Nav Coordinate', 'Mutalist Alad V Nav Coordinate', '异融 Alad V 导航坐标', '异融阿拉德 V 导航坐标'),
+    '6939d5e0d6a357b81964f865': ('Primary Debilitate', 'Primary Debilitate', '主要·衰弱', '主要·衰变'),
+    '6b199ac0093df71c914b40af': ('Sensate Claws', 'Sensate Claws', '感知之爪', '感知利爪'),
+    '6b199ad1093df71c914b40b1': ('Sensate Edge', 'Sensate Edge', '感知边缘', '感知刃缘'),
+    '6b1998fe093df71c914b408b': ('Sensate Rounds', 'Sensate Rounds', '感知弹壳', '感知弹头'),
+    '6b199a14093df71c914b40a1': ('Sensate Shell', 'Sensate Shell', '感知弹头', '感知弹壳'),
+    '6b1989ac093df71c914b3ea8': ('Shotgun Chipflip', 'Shotgun Chipflip', '霰弹枪逆转', '霰弹·逆转'),
+}
+
+
 def _item_meta(it, previous=None):
     previous = previous or {}
     i18n = it.get("i18n") or {}
     zh = (i18n.get("zh-hans") or i18n.get("zh") or {}).get("name") or ""
     en = (i18n.get("en") or {}).get("name") or it.get("item_name") or it.get("url_name") or ""
+    names = _CAUSTIC_NAMES.get(it.get("id")) or _CATALOGUE_TITLES.get(it.get("id"))
+    aliases = []
+    if names and en in names[:2]:
+        before, en, old_zh, new_zh, *variants = names
+        if not zh or zh in (before, en, old_zh, *variants):
+            zh = new_zh
+        aliases = [label for label in names if label not in (en, zh)]
+        # Do not resurrect swapped names even during a partial catalogue read.
+        if en in ("Sensate Rounds", "Sensate Shell"):
+            aliases = [label for label in aliases if label != old_zh]
     return {
+        **({"search_aliases": aliases} if names and en == names[1] else {}),
         "name": en or previous.get("name") or it.get("slug"),
         "name_zh": zh or previous.get("name_zh") or en or it.get("slug"),
         "wm_deleted": False,
@@ -238,6 +286,19 @@ def _item_meta(it, previous=None):
         "tradingTax": it.get("tradingTax"),
         "maxCharges": it.get("maxCharges"),
     }
+
+
+def _remove_name_collisions(items_meta):
+    # A real current title on another item outranks a historical search alias.
+    owners = {}
+    for slug, meta in items_meta.items():
+        for label in (meta.get("name"), meta.get("name_zh")):
+            if label:
+                owners.setdefault(label.casefold(), set()).add(slug)
+    for slug, meta in items_meta.items():
+        if meta.get("search_aliases"):
+            meta["search_aliases"] = [a for a in meta["search_aliases"]
+                                      if not owners.get(a.casefold(), set()) - {slug}]
 
 
 def response_array(payload):
@@ -586,6 +647,7 @@ async def main():
             if previous_ids.get(slug):
                 retained["wm_id"] = previous_ids[slug]
             items_meta[slug] = retained
+    _remove_name_collisions(items_meta)
     updates[Path(ITEMS_OUT)] = catalog_before, json_bytes(items_manifest(items_meta))
     if MAX_ITEMS <= 0:
         updates[Path(IDENTITIES_OUT)] = identity_before, json_bytes(identity_document(items))
