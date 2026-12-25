@@ -76,6 +76,23 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.orders(Reply({"data": [order]})))["avg_max"]["avg"], 20)
         self.assertEqual(await self.orders(Reply({"data": [{**order, "itemId": "other"}]})), "ERROR")
 
+    async def test_inactive_rank_outlier_only_counts_toward_total(self):
+        valid = {"type": "sell", "platinum": 20, "rank": 5, "user": {"status": "online"}}
+        invalid = dict(valid, rank=7, platinum=1, user={"status": "offline"})
+        rows = [valid, dict(valid, rank=0), dict(valid, type="buy")]
+        expected = await self.orders(Reply({"data": rows}))
+        for row in (invalid, dict(invalid, type="buy"), dict(valid, rank=7, visible=False)):
+            with patch("builtins.print") as warning:
+                result = await self.orders(Reply({"data": rows + [row]}))
+            warning.assert_called_once()
+            self.assertEqual(result, dict(expected, total=4))
+        for row in (dict(valid, rank=7), dict(invalid, itemId="other"),
+                    dict(invalid, rank=-1), dict(invalid, rank=True), dict(invalid, platinum=0)):
+            self.assertEqual(await self.orders(Reply({"data": rows + [row]})), "ERROR")
+        self.assertEqual(await self.orders(Reply({"data": [invalid]})), "ERROR")
+        self.assertEqual(capture._trace[-1]["reason"], "rank_exceeds_catalog")
+        capture._trace.clear()
+
     async def test_allowlisted_faults_keep_order_semantics(self):
         for response, reason in [(Reply(status=n), "http_"+str(n)) for n in (404,429,503,509)] + [
                 (Reply({}), "invalid_payload"), (Reply({"data":[None]}), "invalid_payload"),

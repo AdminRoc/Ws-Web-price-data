@@ -309,6 +309,7 @@ def response_array(payload):
 
 def order_rows(payload, item_id, max_rank):
     orders = response_array(payload)
+    inactive_outliers = 0
     for order in orders:
         if not isinstance(order, dict):
             raise ValueError("WM orders contain a non-object row")
@@ -322,8 +323,18 @@ def order_rows(payload, item_id, max_rank):
         if (kind not in ("sell", "buy") or type(order.get("platinum")) is not int or order["platinum"] <= 0 or
                 not isinstance(status, dict) or status.get("status") not in ("online", "ingame", "offline") or
                 ("visible" in order and type(order["visible"]) is not bool) or
-                (rank is not None and (type(rank) is not int or not 0 <= rank <= (max_rank or 0)))):
+                (rank is not None and (type(rank) is not int or rank < 0))):
             raise ValueError("WM order has invalid price, type, seller status, visibility or rank")
+        if rank is not None and rank > (max_rank or 0):
+            # Inactive rows count toward total but never enter any price sample.
+            if not max_rank or (status["status"] != "offline" and order.get("visible", True)):
+                raise ValueError("WM order rank exceeds catalog maximum")
+            inactive_outliers += 1
+    if inactive_outliers:
+        if inactive_outliers == len(orders):
+            raise ValueError("WM order rank exceeds catalog maximum")
+        print(f"::warning::WM inactive rank outliers item_id={quote(item_id, safe='')} "
+              f"count={inactive_outliers} max_rank={max_rank} (total only)", flush=True)
     return orders
 
 
@@ -387,6 +398,8 @@ def _failure(item, attempt, start, status, delay, error=None):
         reason = "dns"
     elif isinstance(error, json.JSONDecodeError):
         reason = "invalid_json"
+    elif isinstance(error, ValueError) and str(error) == "WM order rank exceeds catalog maximum":
+        reason = "rank_exceeds_catalog"
     elif isinstance(error, ValueError):
         reason = "identity_conflict" if str(error) == "WM order belongs to a different item" else "invalid_payload"
     elif isinstance(error, ConnectionError) or type(error).__name__ in {
