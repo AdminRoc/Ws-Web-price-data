@@ -345,9 +345,11 @@ async def fetch_items(session, deadline=None):
         if remaining <= 0:
             raise TimeoutError("Market catalog retry budget exhausted")
         response = None
+        start, status = time.monotonic(), None
         try:
             async with session.get(url, headers=HEADERS,
                                    timeout=aiohttp.ClientTimeout(total=min(ITEMS_TIMEOUT, remaining))) as r:
+                status = r.status
                 if r.status != 200:
                     response = r
                     last = RuntimeError(f"GET {url} -> HTTP {r.status}")
@@ -356,6 +358,8 @@ async def fetch_items(session, deadline=None):
                 response_array(payload)
                 return payload
         except Exception as e:
+            _failure({"id": "", "slug": ""}, attempt, start, status, None, e)
+            _trace[-1]["stage"] = "catalog"
             last = e
             if attempt < ITEMS_RETRIES - 1:
                 if not await retry_wait(_backoff(attempt, response), deadline):
@@ -363,6 +367,102 @@ async def fetch_items(session, deadline=None):
                 continue
             raise
     raise last
+
+
+# Diagnostics have no role in price calculation or in the committed dataset.
+_trace = []
+_pass_number = 0
+
+
+def _failure(item, attempt, start, status, delay, error=None):
+    import socket
+    import ssl
+    if status and status != 200:
+        reason = "http_" + str(status)
+    elif isinstance(error, TimeoutError):
+        reason = "timeout"
+    elif isinstance(error, ssl.SSLError):
+        reason = "tls"
+    elif isinstance(getattr(error, "os_error", error), socket.gaierror):
+        reason = "dns"
+    elif isinstance(error, json.JSONDecodeError):
+        reason = "invalid_json"
+    elif isinstance(error, ValueError):
+        reason = "identity_conflict" if str(error) == "WM order belongs to a different item" else "invalid_payload"
+    elif isinstance(error, ConnectionError) or type(error).__name__ in {
+            "ClientConnectorError", "ClientOSError", "ServerDisconnectedError"}:
+        reason = "connection"
+    else:
+        reason = "response_error" if status else "request_error"
+    _trace.append(dict(item_id=str(item["id"]), slug=item["slug"], stage="orders",
+                       attempt=attempt+1, round=_pass_number, http_status=status,
+                       reason=reason, retry_after=delay, at=int(time.time()),
+                       elapsed_ms=round((time.monotonic()-start)*1000)))
+
+
+def diagnose(items, results, failed, previous_ids, renames, stopped):
+    from collections import Counter
+    import re
+    previous = []
+    history_ok = True
+    try:
+        for path in sorted(Path(SNAPSHOTS_DIR).glob("????-??-??.json"), reverse=True)[:3]:
+            previous.extend(reversed(snapshot_batches(path, path.stem)[1]["batches"]))
+            if len(previous) >= 2:
+                break
+    except (OSError, ValueError, TypeError, AttributeError):
+        previous.clear()
+        history_ok = False
+        print("::warning::Prior Price streak unavailable; retaining current diagnostics")
+    old = {new: prior for prior, new in renames.items()}
+    affected = []
+    recovered = []
+    for item in items:
+        slug = item["slug"]
+        prior = old.get(slug, slug)
+        streak = 0
+        if previous_ids.get(prior) == item["id"]:
+            for batch in previous[:2]:
+                prior_row = batch["items"].get(prior)
+                if not isinstance(prior_row, dict) or prior_row.get("error") is not True:
+                    break
+                streak += 1
+        if slug in failed:
+            affected.append(dict(slug=slug, item_id=item["id"], consecutive_at_least=streak+1,
+                                 identity="same_id" if previous_ids.get(prior)==item["id"] else "unverified"))
+        elif slug in results and streak:
+            recovered.append(dict(slug=slug, item_id=item["id"], prior_failures=streak))
+    for event in _trace:
+        event["recovered"] = event["stage"] == "catalog" or (
+            event["slug"] in results and event["slug"] not in failed)
+        event["terminal_state"] = "recovered" if event["recovered"] else "failed"
+    missing = len(items)-len(results)
+    reasons = Counter(e["reason"] for e in _trace)
+    level = "recovered" if reasons or recovered else "complete"
+    if failed:
+        level = "minor" if len(failed)<=3 and len(failed)*1000<=len(items) else "major"
+    if any(a["consecutive_at_least"]>=3 for a in affected):
+        level = "persistent"
+    if missing or stopped or "identity_conflict" in reasons or len(results)==len(failed):
+        level = "critical"
+    run_id = os.getenv("GITHUB_RUN_ID", "local")
+    report = dict(batch_id="github:" + run_id, run_id=run_id, attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
+                  stage="orders", severity=level,
+                  planned=len(items), successful=len(results)-len(failed), missing=missing,
+                  errors=len(failed), budget_stop=stopped, history_ok=history_ok, recovered_items=len(recovered), recoveries=recovered,
+                  reasons=reasons, affected=affected, events=_trace)
+    if os.getenv("PRICE_DIAGNOSTICS"):
+        Path(os.environ["PRICE_DIAGNOSTICS"]).write_text(json.dumps(report), encoding="utf8")
+        with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf8") as out:
+            print(f"### Price · {level}\n成功 {report['successful']}/{len(items)} · 失败 {len(failed)} · 未采 {missing} · 跨批恢复 {len(recovered)}",file=out)
+            print("失败尝试 " + json.dumps(reasons),file=out)
+            for row in sorted(affected,key=lambda x:-x["consecutive_at_least"])[:30]:
+                name = re.sub(r"[^A-Za-z0-9_-]", "_", row["slug"])[:100]
+                count = row["consecutive_at_least"]
+                print(f"- `{name}` · 连续至少 {count} 批 · {row['identity']}",file=out)
+                if count >= 2:
+                    print(("::error::" if count >= 3 else "::warning::")+f"Price repeated failure {name} ({count}+ batches)")
+    return report
 
 
 async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
@@ -375,6 +475,7 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
         for attempt in range(MAX_RETRIES):
             if time.time() >= deadline:
                 return slug, "ERROR_STOP" if attempt else "SKIPPED"
+            start, status = time.monotonic(), None
             try:
                 await limiter.wait()   # wfm-docs:公共 API ≤3 req/s
                 remaining = deadline - time.time()
@@ -382,6 +483,17 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
                     return slug, "ERROR_STOP" if attempt else "SKIPPED"
                 async with session.get(url, headers=HEADERS,
                                        timeout=aiohttp.ClientTimeout(total=min(20, remaining))) as r:
+                    status = r.status
+                    if status != 200:
+                        hint = r.headers.get("Retry-After")
+                        # Keep seconds or a valid HTTP date, never arbitrary header values.
+                        if hint and not (str(hint).isascii() and str(hint).isdigit() and len(str(hint)) <= 10):
+                            try:
+                                from email.utils import parsedate_to_datetime
+                                hint = parsedate_to_datetime(hint).isoformat()
+                            except (TypeError, ValueError, OverflowError):
+                                hint = None
+                        _failure(item, attempt, start, status, hint)
                     if r.status in (429, 509):
                         throttle.record(False)
                         if not await retry_wait(_backoff(attempt, r), deadline):
@@ -412,7 +524,9 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
                     throttle.record(True)
                     await retry_wait(throttle.jitter(), deadline)
                     return slug, result
-            except Exception:
+            except Exception as exc:
+                if status in (None, 200):
+                    _failure(item, attempt, start, status, None, exc)
                 throttle.record(False)
                 if attempt < MAX_RETRIES - 1 and not await retry_wait(0.5 + random.random(), deadline):
                     return slug, "ERROR_STOP"
@@ -431,6 +545,8 @@ async def run_pass(session, sem, limiter, tasks, max_ranks, results, failed, rou
     timed_out = False
     # Keep one request in flight. Scheduling all items in advance lets the
     # semaphore start a new request before we see SKIPPED or a batch pause.
+    global _pass_number
+    _pass_number = round_no
     for item in pending:
         if time.time() >= deadline:
             timed_out = True
@@ -538,6 +654,9 @@ def items_manifest(items_meta):
 
 
 async def main():
+    global _pass_number
+    _pass_number = 0
+    _trace.clear()
     # Re-running a failed reporting/publish step must not resample an existing batch.
     run_id = os.environ.get("GITHUB_RUN_ID")
     if run_id:
@@ -608,6 +727,11 @@ async def main():
     for slug in failed:
         results[slug] = {"avg": None, "count": 0, "used": 0, "special": True, "error": True}
 
+    if os.getenv("PRICE_DIAGNOSTICS"):
+        try:
+            diagnose(items, results, failed, previous_ids, renames, timed_out)
+        except Exception as exc:
+            print("::warning::Price diagnostics unavailable: " + type(exc).__name__)
     has_avg = sum(1 for v in results.values() if v.get("avg"))
     elapsed = time.time() - t0
     print(f"采集结束，成功 {len(results) - len(failed)}/{len(slugs)}，有卖价 {has_avg}，"
@@ -658,4 +782,15 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except Exception:
+        # A failed catalog or interrupted run still gets an allowlisted receipt.
+        target = os.getenv("PRICE_DIAGNOSTICS")
+        if target and not Path(target).exists():
+            try:
+                Path(target).write_text(json.dumps({"run_id": os.getenv("GITHUB_RUN_ID"),
+                    "severity": "aborted", "events": _trace}), encoding="utf8")
+            except OSError:
+                print("::warning::Price diagnostic file unavailable")
+        raise

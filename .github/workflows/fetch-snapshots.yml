@@ -106,6 +106,7 @@ jobs:
         if: ${{ github.event.inputs.publish_existing != 'true' }}
         run: python3 scripts/fetch_snapshots.py
         env:
+          PRICE_DIAGNOSTICS: ${{ runner.temp }}/price-orders.json
           RUN_TIME_BUDGET: "3300"  # 55 min, same rate limit and retry policy
           # Legacy read-only compatibility until the one-time plaintext migration finishes.
           PRICE_DATA_SECRET: ${{ secrets.PRICE_DATA_SECRET }}
@@ -201,9 +202,38 @@ jobs:
           exit 1
 
       - name: Verify and publish price raw release pointer
+        id: publish
         env:
           KV_WRITE_TOKEN: ${{ secrets.KV_WRITE_TOKEN }}
         run: python3 scripts/publish_release_pointer.py
+
+      - name: Preserve sanitized order diagnostics
+        if: ${{ always() && github.event.inputs.publish_existing != 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: price-orders-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/price-orders.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Summarize delivery evidence
+        if: ${{ always() }}
+        continue-on-error: true
+        env:
+          PUSH_RESULT: ${{ steps.commit.outcome }}
+          LIVE_RESULT: ${{ steps.publish.outcome }}
+          COMPLETE: ${{ steps.coverage.outputs.complete }}
+        run: |
+          {
+            echo "### Price · 交付回执 $GITHUB_RUN_ID / $GITHUB_RUN_ATTEMPT"
+            echo "完整采集证据：${COMPLETE:-未生成} · 提交步骤：$PUSH_RESULT · 活动版本验证：$LIVE_RESULT"
+            if [[ "$LIVE_RESULT" == success && "$COMPLETE" == false ]]; then
+              echo "部分历史已发布。Item 保留上一完整基准，本批无需重采。"
+            elif [[ "$LIVE_RESULT" != success ]]; then
+              echo "先比对远端批次与活动指针。已提交但未发布的可靠版本应使用 publish_existing 恢复。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Keep valid history and distinguish coverage failure from a failed KV write.
       - name: Report incomplete Price capture

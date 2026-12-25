@@ -76,6 +76,39 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.orders(Reply({"data": [order]})))["avg_max"]["avg"], 20)
         self.assertEqual(await self.orders(Reply({"data": [{**order, "itemId": "other"}]})), "ERROR")
 
+    async def test_allowlisted_faults_keep_order_semantics(self):
+        for response, reason in [(Reply(status=n), "http_"+str(n)) for n in (404,429,503,509)] + [
+                (Reply({}), "invalid_payload"), (Reply({"data":[None]}), "invalid_payload"),
+                (Reply({"data":[{"itemId":"private-other"}]}), "identity_conflict")]:
+            capture._trace.clear()
+            self.assertEqual(await self.orders(response), "ERROR")
+            self.assertEqual(capture._trace[-1]["reason"], reason)
+            self.assertNotIn("private-other", json.dumps(capture._trace))
+        capture._trace.clear()
+        await self.orders(Reply({"data":[]}))
+        self.assertEqual(capture._trace, [])
+
+    def test_streak_uses_only_proven_identity_and_does_not_write_history(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(capture, "SNAPSHOTS_DIR", td):
+            path = Path(td, "2026-12-25.json")
+            path.write_text(json.dumps({"date":path.stem, "batches":[
+                {"time":"t","items":{"old":{"error":True}}}]*2}))
+            original = path.read_bytes()
+            item = {"slug":"new","id":"known"}
+            capture._trace.clear()
+            capture._failure(item,0,capture.time.monotonic(),None,None,TimeoutError("secret"))
+            with patch.dict(capture.os.environ, {"PRICE_DIAGNOSTICS":td+"/out.json",
+                                                "GITHUB_STEP_SUMMARY":td+"/summary"}):
+                def check(owner, failures):
+                    return capture.diagnose([item], {"new":{}}, failures,
+                                            {"old":owner}, {"old":"new"}, False)
+                self.assertEqual(check("known", {"new"})["affected"][0]["consecutive_at_least"],3)
+                self.assertEqual(check("other", {"new"})["affected"][0]["consecutive_at_least"],1)
+                self.assertEqual(check("known", set())["recovered_items"],1)
+                self.assertNotIn("secret", Path(td,"out.json").read_text())
+                self.assertEqual(path.read_bytes(),original)
+            capture._trace.clear()
+
     async def test_catalog_retry_respects_seconds_and_http_date(self):
         for header in ("300", formatdate(self.now + 300, usegmt=True)):
             replies = iter([Reply(status=429, retry_after=header), Reply({"data": [{"id": "test"}]})])

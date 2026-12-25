@@ -73,15 +73,15 @@ def select_latest_fully_published_run(runs: list[dict], jobs_for_run) -> dict | 
     for run in runs:
         jobs = jobs_for_run(run)
         producers = [job for job in jobs if job.get("name") == "fetch"]
-        if not producers and run.get("conclusion") == "cancelled":
+        if not jobs and run.get("conclusion") == "cancelled":
             continue
         if len(producers) != 1:
             raise ValueError("Price workflow producer job is missing or ambiguous")
         producer = producers[0]
         if producer.get("conclusion") == "skipped":
             guard = next((job for job in jobs if job.get("name") == "schedule_guard"), None)
-            if run.get("conclusion") == "success" and guard and guard.get("conclusion") == "success":
-                # This was an intentional freshness skip, not a new data publication.
+            if guard and guard.get("conclusion") in ("success", "failure"):
+                # A guard that blocked or failed never produced data. Inspect the prior attempt.
                 continue
         # A verified release can contain partial history. Keep its cooldown without
         # turning the failed coverage verdict into a successful capture.
@@ -89,13 +89,25 @@ def select_latest_fully_published_run(runs: list[dict], jobs_for_run) -> dict | 
             steps = producer.get("steps", [])
             if not isinstance(steps, list) or any(not isinstance(s, dict) for s in steps):
                 raise ValueError("Invalid steps for failed Price workflow")
+            if not steps or len({s.get("name") for s in steps}) != len(steps):
+                raise ValueError("Missing or ambiguous Price workflow steps")
             passed = {s.get("name") for s in steps if s.get("conclusion") == "success"}
             failed = [s.get("name") for s in steps if s.get("conclusion") == "failure"]
             if (failed == ["Report incomplete Price capture"]
                     and (REQUIRED_STEPS | {"Verify Price capture coverage"}) <= passed):
                 return {**run, "partial_publication": True}
+            # A skipped push is positive evidence only in a full failed attempt.
+            by_name = {s["name"]: s.get("conclusion") for s in steps if s.get("name")}
+            if (failed and len(by_name) == len(steps)
+                    and (REQUIRED_STEPS | PUBLISH_EXISTING_STEPS | {"Verify Price capture coverage"}) <= by_name.keys()
+                    and by_name["提交并推送"] == by_name["仅发布已提交数据"]
+                    == by_name["Verify and publish price raw release pointer"] == "skipped"
+                    and by_name["抓取全量快照"] in {"failure", "success", "skipped"}):
+                return None
+            raise ValueError("Price publication uncertain: reconcile committed batch and active pointer; "
+                             "use publish_existing for a verified unpublished commit, never replay capture")
         if run.get("conclusion") != "success":
-            return None
+            raise ValueError("Price producer interrupted; verify committed batch and active pointer")
         steps = producer.get("steps")
         if producer.get("conclusion") != "success" or not isinstance(steps, list) or any(
             not isinstance(step, dict) for step in steps
@@ -110,6 +122,8 @@ def select_latest_fully_published_run(runs: list[dict], jobs_for_run) -> dict | 
                 or PUBLISH_EXISTING_STEPS.issubset(successful_steps)):
             return run
         raise ValueError("Price workflow success is missing producer or publisher steps")
+    if len(runs) >= 10:
+        raise ValueError("No decisive publication evidence in the last ten attempts")
     return None
 
 
@@ -135,6 +149,8 @@ def latest_fully_published_run(repository: str, api_url: str, token: str) -> dic
         jobs = response.get("jobs") if isinstance(response, dict) else None
         if not isinstance(jobs, list) or any(not isinstance(job, dict) for job in jobs):
             raise ValueError("GitHub Actions returned an invalid Price job list")
+        if response.get("total_count") != len(jobs):
+            raise ValueError("Incomplete job history")
         return jobs
 
     return select_latest_fully_published_run(runs, jobs_for_run)
@@ -173,7 +189,9 @@ def main() -> int:
         print(f"::error::Could not verify the last published snapshot ({error})")
         return 1
     except (OSError, ValueError, KeyError, OverflowError) as error:
-        print(f"::error::Could not verify the last published snapshot ({type(error).__name__})")
+        print(f"::error::Could not verify the last published snapshot ({type(error).__name__}). "
+              "Check run steps, committed batch and active pointer. If committed but not live, "
+              "verify the commit and use publish_existing. Do not replay the capture.")
         return 1
     print(f"run_capture={str(run_capture).lower()} ({reason})")
     if not run_capture:

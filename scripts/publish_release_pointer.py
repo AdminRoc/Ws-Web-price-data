@@ -249,6 +249,17 @@ def plan_snapshot(previous, payloads, pointer):
     return layout, chunks
 
 
+def publication_note(message):
+    # Never include response bodies, URLs or request headers in summaries.
+    print(message, flush=True)
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        try:
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as out:
+                print("- " + message, file=out)
+        except OSError:
+            print("::warning::Publication summary unavailable")
+
+
 def stage_snapshot(commit, previous, payloads, token, pointer):
     layout, chunks = plan_snapshot(previous, payloads, pointer)
     slot, files = layout["slot"], layout["files"]
@@ -259,6 +270,8 @@ def stage_snapshot(commit, previous, payloads, token, pointer):
     base = active_base(previous)
     last_write = {}
     writes = {}
+    uncertain = []
+    first_pass = time.perf_counter()
     recovery_wait = 0
 
     def wait_for_readback(seconds):
@@ -301,10 +314,15 @@ def stage_snapshot(commit, previous, payloads, token, pointer):
                 with urllib.request.urlopen(request, timeout=30) as response:
                     response.read()
                 last_write[index] = time.monotonic()
+                print(f"Shard acknowledged index={index} bytes={len(chunk)} write={writes[index]} "
+                      f"elapsed={last_write[index]-started:.2f}s", flush=True)
                 return
             except (urllib.error.URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
                 last_write[index] = time.monotonic()
                 code = getattr(error, "code", None)
+                uncertain.append(code)
+                publication_note(f"Shard POST uncertain index={index} bytes={len(chunk)} "
+                                 f"write={writes[index]} status={code} elapsed={last_write[index]-started:.2f}s")
                 print(f"Chunk {index} POST status={code} stage={edge_stage(error)} "
                       f"elapsed={time.monotonic()-started:.1f}s attempt={attempt+1}/2", file=sys.stderr, flush=True)
                 if code in REJECTED_WRITES or (code is not None and 400 <= code < 500):
@@ -323,6 +341,7 @@ def stage_snapshot(commit, previous, payloads, token, pointer):
 
     for index, chunk in enumerate(chunks):
         stage_chunk(index, chunk)
+    validation = time.perf_counter()
     for path, raw in payloads.items():
         file = files[path]
         for attempt in range(7):
@@ -372,6 +391,12 @@ def stage_snapshot(commit, previous, payloads, token, pointer):
             print(f"Rechecking individual chunks for missing candidate file: {path}", flush=True)
             for index in range(file["start"], file["start"] + file["count"]):
                 stage_chunk(index, chunks[index])
+    publication_note(f"Shard staging: parts={len(chunks)} writes={sum(writes.values())} "
+                     f"extra_writes={sum(writes.values())-len(writes)} uncertain={len(uncertain)} "
+                     f"http503={uncertain.count(503)} initial={validation-first_pass:.2f}s "
+                     f"verification_and_repairs={time.perf_counter()-validation:.2f}s")
+    if uncertain.count(503) >= 2:
+        print("::warning::Repeated 503 during shard staging; verify transport health")
     return layout
 
 
@@ -455,7 +480,11 @@ def main():
             time.sleep(min(185, 182 - elapsed))
     if current_pointer() != previous:
         raise SystemExit("Active pointer changed before staging")
+    stage_start = time.perf_counter()
     pointer["snapshot"] = stage_snapshot(commit, previous, payloads, token, pointer)
+    activation_start = time.perf_counter()
+    publication_note(f"Candidate verified: {len(payloads)} files, staging and verification "
+                     f"{activation_start-stage_start:.1f}s. Activation pending.")
     if current_pointer() != previous:
         raise SystemExit("Active pointer changed during staging")
     remote = subprocess.check_output(["git", "ls-remote", "origin", "refs/heads/main"], cwd=ROOT, text=True).split()
@@ -487,6 +516,8 @@ def main():
                 raise SystemExit("Pointer POST retry delay exceeds budget; verify active slot before recovery")
             time.sleep(pause)
     verify_published_snapshot(pointer, payloads)
+    publication_note(f"Active release verified: {commit}, activation and readback "
+                     f"{time.perf_counter()-activation_start:.1f}s")
     print(f"PRICE RELEASE POINTER OK commit={commit} data_revision={pointer['data_revision']} files_checked={len(payloads)}")
 
 

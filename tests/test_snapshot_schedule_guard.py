@@ -91,10 +91,8 @@ class SnapshotScheduleGuardTests(unittest.TestCase):
             2: [{"name": "fetch", "conclusion": "failure", "steps": []}],
             1: [{"name": "fetch", "conclusion": "success", "steps": []}],
         }
-        result = select_latest_fully_published_run(
-            [failed, published], lambda run: jobs[run["id"]]
-        )
-        self.assertIsNone(result)
+        with self.assertRaises(ValueError):
+            select_latest_fully_published_run([failed, published], lambda run: jobs[run["id"]])
 
     def test_only_verified_partial_publications_keep_the_cooldown(self):
         failed = {"conclusion": "failure", "updated_at": "2026-09-30T09:55:00Z"}
@@ -109,7 +107,35 @@ class SnapshotScheduleGuardTests(unittest.TestCase):
         self.assertTrue(should_run_capture("schedule", result, NOW + WINDOW, WINDOW)[0])
         for step in steps:
             with self.subTest(step=step["name"]), patch.dict(step, {"conclusion": "skipped"}):
-                self.assertIsNone(select_latest_fully_published_run([failed], lambda run: jobs))
+                with self.assertRaises(ValueError):
+                    select_latest_fully_published_run([failed], lambda run: jobs)
+
+    def test_failed_attempt_requires_proof_before_retry(self):
+        steps = [{"name": n, "conclusion": "skipped"} for n in (
+            "抓取全量快照", "Verify Price capture coverage", "提交并推送",
+            "仅发布已提交数据", "Verify and publish price raw release pointer")]
+        steps[0]["conclusion"] = "failure"
+        def select(rows):
+            return select_latest_fully_published_run([{"conclusion":"failure"}],
+                lambda _: [{"name":"fetch", "conclusion":"failure", "steps":rows}])
+        self.assertIsNone(select(steps))
+        for rows in (None, [], steps[:-1], steps+steps):
+            with self.assertRaises(ValueError):
+                select(rows)
+        for state in ("success", "failure", "cancelled"):
+            steps[2]["conclusion"] = state
+            with self.assertRaises(ValueError):
+                select(steps)
+
+    def test_guard_failure_does_not_hide_a_previous_uncertain_commit(self):
+        runs = [{"id": 2, "conclusion":"failure"}, {"id": 1, "conclusion":"failure"}]
+        jobs = {2: [{"name":"schedule_guard","conclusion":"failure"},
+                    {"name":"fetch","conclusion":"skipped"}],
+                1: [{"name":"fetch","conclusion":"failure","steps":[]}]}
+        with self.assertRaises(ValueError):
+            select_latest_fully_published_run(runs, lambda r: jobs[r["id"]])
+        with self.assertRaises(ValueError):
+            select_latest_fully_published_run(runs[:1]*10, lambda r: jobs[r["id"]])
 
     def test_successful_publish_existing_run_counts_as_a_publication(self):
         run = {"id": 3, "conclusion": "success", "updated_at": "2026-09-30T09:40:00Z"}
@@ -137,7 +163,7 @@ class SnapshotScheduleGuardTests(unittest.TestCase):
         ]
         api_json.side_effect = [
             {"workflow_runs": [run]},
-            {"jobs": [{"name": "fetch", "conclusion": "success", "steps": steps}]},
+            {"total_count": 1, "jobs": [{"name": "fetch", "conclusion": "success", "steps": steps}]},
         ]
         result = latest_fully_published_run("AdminRoc/Ws-Web-price-data", "https://api.github.com", "dummy")
         self.assertEqual(result, run)
