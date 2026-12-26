@@ -48,6 +48,19 @@ class SnapshotCopyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "size limit"):
             copy.pack(self.p, noise)
 
+    def test_capacity_warns_on_total_envelope_without_changing_publication(self):
+        with patch.dict(copy.os.environ, {"GITHUB_ACTIONS": "true"}):
+            for n, level in [(809999, "ok"), (810000, "watch"), (854999, "watch"),
+                             (855000, "critical"), (900000, "critical"), (900001, "oversize")]:
+                line = copy.capacity(n)
+                self.assertEqual(line.startswith("::warning "), level in ("critical", "oversize"))
+                self.assertIn(f"capacity={level} bytes={n} limit=900000 remaining={900000-n}", line)
+        with patch.object(copy, "MAX_COPY", len(self.data)), patch("builtins.print") as log:
+            self.assertEqual(copy.pack(self.p, self.raw), self.data)
+            log.assert_called_once_with(copy.capacity(len(self.data)))
+        with patch.object(copy, "MAX_COPY", len(self.data)-1):
+            self.assertEqual(self.simulate([None], error=ValueError), [2])
+
     def test_pointer_or_content_damage(self):
         for change in ({"count": 6}, {"start": 58}, {"sha256": "0" * 64}):
             with patch.dict(self.file, change), self.assertRaises(ValueError):

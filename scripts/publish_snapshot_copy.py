@@ -20,6 +20,17 @@ MAX_COPY = 900_000
 CHUNK = origin.CHUNK_BYTES
 
 
+def capacity(size):
+    # Charge the complete binary envelope, including the hash and row metadata.
+    level = ("oversize" if size > MAX_COPY else "critical" if size * 100 >= MAX_COPY * 95
+             else "watch" if size * 100 >= MAX_COPY * 90 else "ok")
+    message = (f"snapshot-copy capacity={level} bytes={size} limit={MAX_COPY} "
+               f"remaining={MAX_COPY - size}")
+    if level in ("critical", "oversize") and os.environ.get("GITHUB_ACTIONS") == "true":
+        message = "::warning title=Price optional gzip capacity::" + message
+    return message
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -75,6 +86,7 @@ def pack(p, raw):
         "packed": len(zipped), "zip": sha(zipped), "rows": rows,
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
     payload = len(header).to_bytes(4, "big") + header + zipped
+    print(capacity(len(payload) + 32))
     require(len(header) <= 2048 and len(payload) + 32 <= MAX_COPY, "copy exceeds size limit")
     return hashlib.sha256(payload).digest() + payload
 
