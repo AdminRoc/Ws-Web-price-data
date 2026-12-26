@@ -32,3 +32,22 @@ jobs:
           REPAIR_POINTER_SHA256: ${{ inputs.repair_pointer_sha256 }}
           KV_WRITE_TOKEN: ${{ secrets.KV_WRITE_TOKEN }}
         run: python3 scripts/publish_release_pointer.py
+
+  snapshot_copy:
+    needs: publish
+    continue-on-error: true
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+      - name: Verify active bytes and publish the optional gzip copy
+        env:
+          KV_WRITE_TOKEN: ${{ secrets.KV_WRITE_TOKEN }}
+        run: python3 -B scripts/publish_snapshot_copy.py

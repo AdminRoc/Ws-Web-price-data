@@ -243,3 +243,22 @@ jobs:
         run: |
           echo "::error::Incomplete Price capture ($COUNTS). History published and verified. Do not rerun this batch."
           exit 1
+
+  snapshot_copy:
+    needs: fetch
+    continue-on-error: true
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+      - name: Verify active bytes and publish the optional gzip copy
+        env:
+          KV_WRITE_TOKEN: ${{ secrets.KV_WRITE_TOKEN }}
+        run: python3 -B scripts/publish_snapshot_copy.py
