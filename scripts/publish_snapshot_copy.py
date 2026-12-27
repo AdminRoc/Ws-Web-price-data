@@ -16,8 +16,21 @@ import publish_release_pointer as origin
 SITE = "price"
 TARGET = "table/latest.json"
 ROUTE = "/api/release-artifact"
-MAX_COPY = 900_000
+PART_LIMIT = 900_000
+HEAD_PREFIX = 40
+TAIL_PREFIX = 36
+MAX_COPY = 2 * PART_LIMIT - HEAD_PREFIX - TAIL_PREFIX
 CHUNK = origin.CHUNK_BYTES
+
+
+def parts(data):
+    require(len(data) <= MAX_COPY, "copy exceeds size limit")
+    if len(data) <= PART_LIMIT:
+        return data, None
+    digest = hashlib.sha256(data).digest()
+    boundary = PART_LIMIT - HEAD_PREFIX
+    return (b"WSG2" + len(data).to_bytes(4, "big") + digest + data[:boundary],
+            b"WST2" + digest + data[boundary:])
 
 
 def capacity(size):
@@ -25,7 +38,7 @@ def capacity(size):
     level = ("oversize" if size > MAX_COPY else "critical" if size * 100 >= MAX_COPY * 95
              else "watch" if size * 100 >= MAX_COPY * 90 else "ok")
     message = (f"snapshot-copy capacity={level} bytes={size} limit={MAX_COPY} "
-               f"remaining={MAX_COPY - size}")
+               f"remaining={MAX_COPY - size} parts={1 if size <= PART_LIMIT else 2}")
     if level in ("critical", "oversize") and os.environ.get("GITHUB_ACTIONS") == "true":
         message = "::warning title=Price optional gzip capacity::" + message
     return message
@@ -96,9 +109,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def exchange(p, token, data=None):
+def exchange(p, token, data=None, *, tail=False):
     revision, slot, _, base = identity(p)
-    op = "inspect" if data is None else "store"
+    op = "inspect" if data is None else ("tail" if tail else "store")
     url = origin.ENDPOINT + ROUTE + f"?copy={op}&slot={slot}&revision={revision}"
     req = urllib.request.Request(url, data=data or b"", method="POST", headers={
         "Content-Type": "application/octet-stream", "X-WFS-Base": base,
@@ -126,9 +139,14 @@ def publish(token):
     digest = data[:32].hex()
     require(origin.current_pointer() == p, "batch changed before store")
     print(f"snapshot-copy ready site={SITE} revision={rev} slot={slot} raw={len(raw)} stored={len(data)}", flush=True)
+    head, tail = parts(data)
+    if tail is not None:
+        # This acknowledgement only authorizes sending the head, never activation.
+        require(exchange(p, token, tail, tail=True) == sha(data), "tail acknowledgement mismatch")
+        require(origin.current_pointer() == p, "batch changed before head")
     # No replay on ambiguous completion. Only inspect the same slot and revision.
     try:
-        require(exchange(p, token, data) == digest, "unexpected stored digest")
+        require(exchange(p, token, head) == digest, "unexpected stored digest")
     except urllib.error.HTTPError as error:
         if error.code < 500:
             raise

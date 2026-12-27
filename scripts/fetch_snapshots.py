@@ -307,6 +307,12 @@ def response_array(payload):
     return payload["data"]
 
 
+class RankOutlier(ValueError):
+    def __init__(self, limit, rank, condition):
+        super().__init__("WM order rank exceeds catalog maximum")
+        self.detail = dict(catalog_max=limit, observed_rank=rank, condition=condition)
+
+
 def order_rows(payload, item_id, max_rank):
     orders = response_array(payload)
     inactive_outliers = 0
@@ -328,11 +334,11 @@ def order_rows(payload, item_id, max_rank):
         if rank is not None and rank > (max_rank or 0):
             # Inactive rows count toward total but never enter any price sample.
             if not max_rank or (status["status"] != "offline" and order.get("visible", True)):
-                raise ValueError("WM order rank exceeds catalog maximum")
+                raise RankOutlier(max_rank, rank, "active" if max_rank else "unranked")
             inactive_outliers += 1
     if inactive_outliers:
         if inactive_outliers == len(orders):
-            raise ValueError("WM order rank exceeds catalog maximum")
+            raise RankOutlier(max_rank, max(o["rank"] for o in orders), "all_inactive")
         print(f"::warning::WM inactive rank outliers item_id={quote(item_id, safe='')} "
               f"count={inactive_outliers} max_rank={max_rank} (total only)", flush=True)
     return orders
@@ -410,6 +416,7 @@ def _failure(item, attempt, start, status, delay, error=None):
     _trace.append(dict(item_id=str(item["id"]), slug=item["slug"], stage="orders",
                        attempt=attempt+1, round=_pass_number, http_status=status,
                        reason=reason, retry_after=delay, at=int(time.time()),
+                       **(error.detail if isinstance(error, RankOutlier) else {}),
                        elapsed_ms=round((time.monotonic()-start)*1000)))
 
 
@@ -472,7 +479,15 @@ def diagnose(items, results, failed, previous_ids, renames, stopped):
             for row in sorted(affected,key=lambda x:-x["consecutive_at_least"])[:30]:
                 name = re.sub(r"[^A-Za-z0-9_-]", "_", row["slug"])[:100]
                 count = row["consecutive_at_least"]
-                print(f"- `{name}` · 连续至少 {count} 批 · {row['identity']}",file=out)
+                events = [e for e in _trace if e["stage"] == "orders" and e["slug"] == row["slug"]]
+                last = events[-1] if events else {}
+                reason = last.get("reason", "unavailable")
+                detail = (f" · {last['condition']} · 等级 {last['observed_rank']} / 目录上限 {last['catalog_max']}"
+                          if "condition" in last else "")
+                message = (f"{name} · 连续至少 {count} 批 · {row['identity']} · orders "
+                           f"失败 {len(events)} 次 · 末次 {reason}{detail}")
+                print("- " + message, file=out)
+                print("Price item failure " + message, flush=True)
                 if count >= 2:
                     print(("::error::" if count >= 3 else "::warning::")+f"Price repeated failure {name} ({count}+ batches)")
     return report

@@ -93,6 +93,25 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(capture._trace[-1]["reason"], "rank_exceeds_catalog")
         capture._trace.clear()
 
+    async def test_rank_diagnostics_explain_rejection_without_order_data(self):
+        row = {"type": "sell", "platinum": 1, "rank": 7,
+               "user": {"status": "online", "name": "private-seller"}}
+        capture._trace.clear()
+        self.addCleanup(capture._trace.clear)
+        self.assertEqual(await self.orders(Reply({"data": [row]})), "ERROR")
+        event = capture._trace[-1]
+        self.assertEqual((event["condition"], event["observed_rank"], event["catalog_max"]),
+                         ("active", 7, 5))
+        with tempfile.TemporaryDirectory() as d, patch.object(capture, "SNAPSHOTS_DIR", d), \
+                patch.dict(capture.os.environ, {"PRICE_DIAGNOSTICS": d+"/out.json",
+                                               "GITHUB_STEP_SUMMARY": d+"/summary"}):
+            capture.diagnose([{"slug":"sample","id":"fixture-id"}], {"sample":{"error":True}},
+                             {"sample"}, {}, {}, False)
+            summary = Path(d, "summary").read_text("utf8")
+            self.assertIn("rank_exceeds_catalog", summary)
+            self.assertIn("等级 7 / 目录上限 5", summary)
+            self.assertNotIn("private-seller", summary + Path(d,"out.json").read_text())
+
     async def test_allowlisted_faults_keep_order_semantics(self):
         for response, reason in [(Reply(status=n), "http_"+str(n)) for n in (404,429,503,509)] + [
                 (Reply({}), "invalid_payload"), (Reply({"data":[None]}), "invalid_payload"),
