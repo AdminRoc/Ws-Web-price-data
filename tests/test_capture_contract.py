@@ -40,6 +40,15 @@ class Reply:
 
 
 class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
+    def test_rank_limits_follow_ids_not_slugs(self):
+        old, ids = {"old":{"maxRank":7}}, {"old":"fixed"}
+        current = [dict(id="fixed", slug="new", maxRank=5), dict(id="other", slug="old")]
+        self.assertEqual(list(capture.rank_changes(old, ids, current)), [("new",7,5)])
+        for bad in (True, -1, "5", 5.5):
+            with self.assertRaisesRegex(ValueError,"rank limit"):
+                capture.validate_current_items([dict(current[0],maxRank=bad)], minimum=1)
+        self.assertEqual(old["old"]["maxRank"], 7)
+
     async def test_rerun_of_saved_batch_stops_before_catalog_or_wait(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(capture, "SNAPSHOTS_DIR", tmp), \
                 patch.dict(capture.os.environ, {"GITHUB_RUN_ID": "777"}), \
@@ -92,6 +101,21 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.orders(Reply({"data": [invalid]})), "ERROR")
         self.assertEqual(capture._trace[-1]["reason"], "rank_exceeds_catalog")
         capture._trace.clear()
+
+    async def test_catalog_conflict_defers_to_next_pass_without_changing_the_rank(self):
+        valid = dict(type="sell", platinum=20, rank=5, user={"status":"online"})
+        stale = dict(valid, rank=7, platinum=1)
+        capture._trace.clear()
+        self.addCleanup(capture._trace.clear)
+        with patch.object(capture, "MAX_RETRIES", 4):
+            for kind in ("sell", "buy"):
+                before = len(capture._trace)
+                self.assertEqual(await self.orders(Reply({"data":[valid,dict(stale,type=kind)]})), "ERROR")
+                self.assertEqual(len(capture._trace), before + 1)
+                self.assertEqual(capture._trace[-1]["observed_rank"], 7)
+        recovered = await self.orders(Reply({"data":[valid,dict(stale,user={"status":"offline"})]}))
+        self.assertEqual((recovered["total"], recovered["avg"], recovered["avg_max"]["avg"]), (2,20,20))
+        self.assertEqual(stale["rank"], 7)
 
     async def test_rank_diagnostics_explain_rejection_without_order_data(self):
         row = {"type": "sell", "platinum": 1, "rank": 7,

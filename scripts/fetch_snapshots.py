@@ -54,6 +54,7 @@ from history_files import json_bytes, read_bytes, read_json, replace_documents
 
 from item_identity import (
     build_slug_renames,
+    rank_changes,
     identity_document,
     plan_history_rekeys,
     remap_previous_metadata,
@@ -552,6 +553,12 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
                     throttle.record(True)
                     await retry_wait(throttle.jitter(), deadline)
                     return slug, result
+            except RankOutlier as exc:
+                # A coherent response conflicts with the catalog. Keep the item
+                # failed, but only sample it again in the next delayed pass.
+                _failure(item, attempt, start, status, None, exc)
+                await retry_wait(throttle.jitter(), deadline)
+                return slug, "ERROR"
             except Exception as exc:
                 if status in (None, 200):
                     _failure(item, attempt, start, status, None, exc)
@@ -722,6 +729,11 @@ async def main():
             raise ValueError('Previous price identity documents lack their item maps')
         renames = build_slug_renames(previous_items, previous_ids, items)
         validate_new_slug_history(DATA_DIR, previous_items, previous_ids, items)
+        changes = list(rank_changes(previous_items, previous_ids, items))
+        if changes:
+            sample = ", ".join(f"{quote(slug, safe='')} {before}->{after}"
+                               for slug, before, after in changes[:10])
+            print(f"::warning::Price rank limit changes by stable ID: {len(changes)} ({sample})", flush=True)
         print(f"身份连续性验证通过：{len(items)} 个物品，{len(renames)} 个 slug 变更", flush=True)
     else:
         catalog_before = read_bytes(ITEMS_OUT)

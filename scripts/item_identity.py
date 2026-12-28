@@ -24,6 +24,27 @@ def validate_current_items(items, minimum=1500):
         raise ValueError('WM item manifest has missing or duplicate stable ids')
     if any(not valid_slug(value) for value in slugs) or len(set(slugs)) != len(slugs):
         raise ValueError('WM item manifest has malformed or duplicate slugs')
+    for item in items:
+        rank_limit(item)
+
+
+def rank_limit(item):
+    value = item.get("maxRank")
+    if value is None:
+        return 0
+    if type(value) is not int or value < 0:
+        raise ValueError("Invalid catalog rank limit")
+    return value
+
+
+def rank_changes(previous_meta, previous_ids, current_items):
+    """Report changes under the same identity, even across a slug rename."""
+    old = {str(uid): rank_limit(previous_meta[slug]) for slug, uid in previous_ids.items()
+           if slug in previous_meta and uid and not previous_meta[slug].get("wm_deleted")}
+    for row in current_items:
+        before, after = old.get(str(row["id"])), rank_limit(row)
+        if before is not None and before != after:
+            yield row["slug"], before, after
 
 
 # The active-only sidecar predates this guard. This exact historical owner is
