@@ -17,7 +17,7 @@
   - data/daily/{昨日}.json       { date, tz, generated, items: {slug: {avg,samples,valid,min,max,std}} }
   - data/series/{slug}.json      { slug, name, name_zh, category, days: [{d,avg,std,valid}...] } 保留1000天
   - data/table/latest.json       { generated, day, last_daily, items: {slug: {name,name_zh,category,
-                                  today, ma3..ma90, std3..std90, chg3..chg90, short_pred, long_pred}} }
+                                  today, last_avg, last_avg_day, today_chg, ma3..ma90, std3..std90, chg3..chg90, short_pred, long_pred}} }
   - data/meta/latest.json        站点状态元数据(今日/最近日均价/天数/物品数/快照信息)
 """
 import argparse
@@ -360,8 +360,16 @@ def predict_long(P, ma30, std30, ma90, std90, days):
 
 
 # ── 4. 表格 bundle ─────────────────────────────────────────────────────
-def _ma_set(vals, today_entry, today_chg):
+def _ma_set(history, today_entry, yesterday):
     """由日均价序列 + 今日临时均价计算一组 MA/σ/环比字段(主口径与等级口径共用)。"""
+    vals = [value for _, value in history]
+    last_day, last_avg = history[-1] if history else (None, None)
+    # Preserve the last available quote for filters and forecasts. A gap in
+    # this particular rank's history makes the calendar-day comparison absent.
+    today_chg = None
+    if (last_day == yesterday and last_avg is not None and last_avg > 0
+            and today_entry and today_entry["avg"] > 0):
+        today_chg = (today_entry["avg"] - last_avg) / last_avg
     values = vals + ([today_entry["avg"]] if today_entry else [])
     if not values:
         return None
@@ -389,7 +397,8 @@ def _ma_set(vals, today_entry, today_chg):
     ma90, std90 = _win(90)
     return {
         "today": today_entry,
-        "last_avg": _r2(vals[-1] if vals else None),
+        "last_avg": _r2(last_avg),
+        "last_avg_day": last_day,
         "today_chg": _r4(today_chg),
         "ma3": _r2(ma3), "std3": _r2(std3), "chg3": _r4(_chg(3)),
         "ma7": _r2(ma7), "std7": _r2(std7), "chg7": _r4(_chg(7)),
@@ -406,6 +415,7 @@ def build_table_bundle(items_meta, today):
     可分级物品(maxRank>0)额外输出 rank_mas:{'0':{...},'max':{...}} 等级专属统计,
     供前端把搜索结果拆分为 0级/满级 两个对象。"""
     # 物品 → 日均价序列(最近 TABLE_MAX_DAYS 天,按日期升序)
+    yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
     daily_files = []
     if os.path.isdir(DAILY_DIR):
         daily_files = sorted(f for f in os.listdir(DAILY_DIR) if f.endswith(".json"))
@@ -415,17 +425,19 @@ def build_table_bundle(items_meta, today):
     series_zero_by_slug = {}
     series_max_by_slug = {}
     for fname in daily_files:
-        date = fname[:-5]
+        day = fname[:-5]
         doc = load_json(os.path.join(DAILY_DIR, fname))
-        if not doc:
-            continue
-        for slug, e in (doc.get("items") or {}).items():
+        if not isinstance(doc, dict) or day >= today or doc.get("date") != day:
+            raise ValueError(f"Unexpected daily date for {today}: {day}")
+        # An unverified or empty sample cannot be a denominator.
+        rows = closed_day_items(doc, day) if day == yesterday else doc.get("items") or {}
+        for slug, e in rows.items():
             if e.get("avg") is not None:
-                series_by_slug.setdefault(slug, []).append((date, e["avg"]))
+                series_by_slug.setdefault(slug, []).append((day, e["avg"]))
             if e.get("avg_zero") and e["avg_zero"].get("avg") is not None:
-                series_zero_by_slug.setdefault(slug, []).append((date, e["avg_zero"]["avg"]))
+                series_zero_by_slug.setdefault(slug, []).append((day, e["avg_zero"]["avg"]))
             if e.get("avg_max") and e["avg_max"].get("avg") is not None:
-                series_max_by_slug.setdefault(slug, []).append((date, e["avg_max"]["avg"]))
+                series_max_by_slug.setdefault(slug, []).append((day, e["avg_max"]["avg"]))
 
     # 今日快照 → 临时当日均价(含等级)
     snap_today = load_json(os.path.join(SNAPSHOTS_DIR, f"{today}.json"))
@@ -433,6 +445,8 @@ def build_table_bundle(items_meta, today):
     today_zero = {}
     today_max = {}
     if snap_today:
+        if snap_today.get("date") != today:
+            raise ValueError(f"Unexpected snapshot date for {today}")
         for batch in (snap_today.get("batches") or []):
             for slug, rec in (batch.get("items") or {}).items():
                 if rec.get("avg") is not None:
@@ -447,7 +461,7 @@ def build_table_bundle(items_meta, today):
     all_slugs = (set(series_by_slug) | set(today_series)) & set(items_meta or {})
     for slug in all_slugs:
         meta = (items_meta or {}).get(slug) or {}
-        vals = [v for _, v in series_by_slug.get(slug, [])]          # 日均价序列
+        history = series_by_slug.get(slug, [])
         today_avgs = today_series.get(slug)
         today_entry = None
         if today_avgs:
@@ -456,14 +470,10 @@ def build_table_bundle(items_meta, today):
                 "std": _r2(_stdev(today_avgs)),
                 "valid": len(today_avgs),
             }
-        last_avg = vals[-1] if vals else None          # 前一天日均价(区间筛选用)
-        today_chg = None
-        if today_entry and today_entry.get("avg") is not None and last_avg:
-            today_chg = (today_entry["avg"] - last_avg) / last_avg   # 当日波幅:当日均价 vs 前一日日均价
-        ma = _ma_set(vals, today_entry, today_chg)
+        ma = _ma_set(history, today_entry, yesterday)
         if ma is None:
             continue
-        n_days = len(vals) + (1 if today_entry else 0)
+        n_days = len(history) + (1 if today_entry else 0)
         P = (today_entry or {}).get("avg") if today_entry else ma["last_avg"]
         ma["short_pred"] = predict_short(P, ma["ma3"], ma["ma14"], ma["std3"], ma["std14"],
                                          ma["ma30"], ma["std30"], n_days)
@@ -482,9 +492,9 @@ def build_table_bundle(items_meta, today):
         rank_mas = {}
         for rkey, rseries, rtoday in (("0", series_zero_by_slug, today_zero),
                                       ("max", series_max_by_slug, today_max)):
-            rvals = [v for _, v in rseries.get(slug, [])]
+            rank_history = rseries.get(slug, [])
             rt_avgs = rtoday.get(slug)
-            if not rvals and not rt_avgs:
+            if not rank_history and not rt_avgs:
                 continue
             rt_entry = None
             if rt_avgs:
@@ -493,14 +503,10 @@ def build_table_bundle(items_meta, today):
                     "std": _r2(_stdev(rt_avgs)),
                     "valid": len(rt_avgs),
                 }
-            r_last = rvals[-1] if rvals else (rt_entry["avg"] if rt_entry else None)
-            r_chg = None
-            if rt_entry and rt_entry.get("avg") is not None and r_last:
-                r_chg = (rt_entry["avg"] - r_last) / r_last
-            rma = _ma_set(rvals, rt_entry, r_chg)
+            rma = _ma_set(rank_history, rt_entry, yesterday)
             if rma is None:
                 continue
-            r_days = len(rvals) + (1 if rt_entry else 0)
+            r_days = len(rank_history) + (1 if rt_entry else 0)
             rP = rt_entry["avg"] if rt_entry else rma["last_avg"]
             rma["short_pred"] = predict_short(rP, rma["ma3"], rma["ma14"], rma["std3"], rma["std14"],
                                               rma["ma30"], rma["std30"], r_days)
