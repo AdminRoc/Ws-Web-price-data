@@ -89,18 +89,18 @@ jobs:
         run: pip install aiohttp -q
 
       - name: 测试 item ID 连续性与历史迁移冲突保护
-        run: python3 -m unittest discover -s tests -p 'test_item_identity.py' -v
+        run: python3 -m unittest discover -b -s tests -p 'test_item_identity.py' -v
 
       - name: Test complete item-average artifact preservation
-        run: python3 -m unittest discover -s tests -p 'test_build_item_averages.py' -v
+        run: python3 -m unittest discover -b -s tests -p 'test_build_item_averages.py' -v
 
       - name: Test server-directed retry delays before WM requests
-        run: python3 -m unittest discover -s tests -p 'test_fetch_snapshot_retry_after.py' -v
+        run: python3 -m unittest discover -b -s tests -p 'test_fetch_snapshot_retry_after.py' -v
 
       - name: Test the capture and history write contract
         run: |
-          python3 -m unittest discover -s tests -p 'test_capture*.py' -v
-          python3 -m unittest discover -s tests -p 'test_snapshot_schedule_guard.py' -v
+          python3 -m unittest discover -b -s tests -p 'test_capture*.py' -v
+          python3 -m unittest discover -b -s tests -p 'test_snapshot_schedule_guard.py' -v
 
       - name: 抓取全量快照
         if: ${{ github.event.inputs.publish_existing != 'true' }}
