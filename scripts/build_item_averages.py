@@ -51,6 +51,11 @@ def validate_row(slug, row, max_rank):
         return False
     if not valid_metric(row.get("total")):
         return False
+    if "rank_excluded" in row:
+        excluded = row["rank_excluded"]
+        if (not valid_metric(excluded) or not excluded or max_rank <= 0
+                or not row["total"] or row["count"] > row["total"]):
+            return False
     for key in ("avg_zero", "avg_max"):
         metric = row.get(key)
         if metric is not None:
@@ -266,6 +271,9 @@ def build(write=True, *, previous_revision=None):
             history.insert(0, previous)
             print(f"Verified additive Price fallback batch at {previous[0].isoformat()}.")
     rows, stale_values, stale_items = carry_recent_values(rows, history, captured_at, live)
+    # Coverage metadata stays in the signed-off snapshot, never the consumer map.
+    for row in rows.values():
+        row.pop("rank_excluded", None)
     payload = {
         "schema_version": 1,
         "data_revision": revision,

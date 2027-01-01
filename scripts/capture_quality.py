@@ -10,6 +10,9 @@ from build_item_averages import (
 )
 
 
+MAX_ISOLATED_ITEMS = 3
+
+
 def sample_digest(batch):
     fields = {k: v for k, v in batch.items() if k not in ("sample_sha256", "batch_id")}
     raw = json.dumps(fields, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -24,6 +27,8 @@ class Coverage:
     missing: int
     sampled: str
     baseline: str
+    isolated_items: int = 0
+    excluded_orders: int = 0
 
     @property
     def complete(self):
@@ -69,9 +74,12 @@ def inspect_capture(root, revision):
     counts = {"planned_items": len(live), "captured_items": len(rows), "error_items": errors}
     if len(rows) == errors or any(type(batch.get(k)) is not int or batch[k] != v for k, v in counts.items()):
         raise ValueError("No successful Price observations or inconsistent coverage counts")
+    excluded = [row["rank_excluded"] for row in rows.values() if "rank_excluded" in row]
+    if len(excluded) > MAX_ISOLATED_ITEMS:
+        raise ValueError("Widespread rank conflict cannot be accepted as isolated")
     baseline = parse_time(read_json(meta / "item-averages.json")["source"]["captured_at"])
     report = Coverage(len(live), len(rows) - errors, errors, len(live) - len(rows),
-                      captured.isoformat(), baseline.isoformat() if baseline else "")
+                      captured.isoformat(), baseline.isoformat() if baseline else "", len(excluded), sum(excluded))
     if not baseline or baseline > captured or (baseline == captured) != report.complete:
         raise ValueError("Item baseline does not agree with Price capture coverage")
     return report
@@ -88,6 +96,8 @@ if __name__ == "__main__":
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         print(f"complete={complete}\ncounts={counts}", file=out)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+        if report.isolated_items:
+            print(f"等级越界隔离 {report.isolated_items} 件商品，剔除 {report.excluded_orders} 条订单。", file=out)
         print("### Price 采集" + ("完整" if report.complete else "不完整"), file=out)
         print(f"\n成功 {report.successful}/{report.planned}，失败 {report.errors}，未采 {report.missing}。"
               f"采样时间 {report.sampled}，Item 完整基准 {report.baseline}。\n", file=out)

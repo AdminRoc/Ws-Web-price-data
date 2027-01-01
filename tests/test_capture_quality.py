@@ -59,6 +59,21 @@ class CaptureQualityTests(unittest.TestCase):
         self.assertFalse(partial.complete)
         self.assertEqual((partial.successful, partial.missing, partial.errors), (1, 0, 1))
 
+    def test_isolated_coverage_is_complete_only_with_valid_evidence(self):
+        self.write("meta/items", {"items": {"a": {"maxRank":5}, "b": {}}})
+        metric = dict(avg=7,count=1,used=1)
+        self.rows["a"] = dict(metric, total=1, max_rank=5, avg_max=metric,
+                              avg_zero=dict(avg=None,count=0,used=0), rank_excluded=2)
+        self.stage()
+        report = inspect_capture(self.root,"42")
+        self.assertTrue(report.complete)
+        self.assertEqual((report.isolated_items,report.excluded_orders),(1,2))
+        for bad in (True,0,-1,None,"2",1.5):
+            self.rows["a"]["rank_excluded"] = bad
+            self.stage()
+            with self.assertRaises(ValueError):
+                inspect_capture(self.root,"42")
+
     def test_inconsistent_evidence_stops_before_publication(self):
         for override in (dict(batch_id="github:41"), dict(sample_sha256="0"*64),
                          dict(planned_items=1), dict(captured_items=1), dict(errors=1),

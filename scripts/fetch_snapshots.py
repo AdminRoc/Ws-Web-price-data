@@ -49,7 +49,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 from pathlib import Path
 
-from capture_quality import sample_digest
+from capture_quality import MAX_ISOLATED_ITEMS, sample_digest
 from history_files import json_bytes, read_bytes, read_json, replace_documents
 
 from item_identity import (
@@ -314,9 +314,11 @@ class RankOutlier(ValueError):
         self.detail = dict(catalog_max=limit, observed_rank=rank, condition=condition)
 
 
-def order_rows(payload, item_id, max_rank):
+def order_rows(payload, item_id, max_rank, previous_limit=None):
     orders = response_array(payload)
-    inactive_outliers = 0
+    clean, rejected = [], []
+    active = {"sell": 0, "buy": 0}
+    invalid = {"sell": 0, "buy": 0}
     for order in orders:
         if not isinstance(order, dict):
             raise ValueError("WM orders contain a non-object row")
@@ -327,22 +329,34 @@ def order_rows(payload, item_id, max_rank):
         kind = order.get("type", order.get("order_type", order.get("orderType")))
         status = order.get("user")
         rank = order.get("rank")
+        if order.get("mod_rank") is not None and (type(order["mod_rank"]) is not int or order["mod_rank"] != rank):
+            raise ValueError("WM order has ambiguous rank fields")
         if (kind not in ("sell", "buy") or type(order.get("platinum")) is not int or order["platinum"] <= 0 or
                 not isinstance(status, dict) or status.get("status") not in ("online", "ingame", "offline") or
                 ("visible" in order and type(order["visible"]) is not bool) or
                 (rank is not None and (type(rank) is not int or rank < 0))):
             raise ValueError("WM order has invalid price, type, seller status, visibility or rank")
+        visible = status["status"] != "offline" and order.get("visible", True)
         if rank is not None and rank > (max_rank or 0):
-            # Inactive rows count toward total but never enter any price sample.
-            if not max_rank or (status["status"] != "offline" and order.get("visible", True)):
-                raise RankOutlier(max_rank, rank, "active" if max_rank else "unranked")
-            inactive_outliers += 1
-    if inactive_outliers:
-        if inactive_outliers == len(orders):
-            raise RankOutlier(max_rank, max(o["rank"] for o in orders), "all_inactive")
-        print(f"::warning::WM inactive rank outliers item_id={quote(item_id, safe='')} "
-              f"count={inactive_outliers} max_rank={max_rank} (total only)", flush=True)
-    return orders
+            rejected.append(rank)
+            invalid[kind] += int(visible)
+        else:
+            clean.append(order)
+            active[kind] += int(visible and rank is not None)
+
+    # Affected sides must retain at least as many active ranked orders as were lost.
+    # Validate the entire response first. A later identity/shape conflict must
+    # never be hidden by an earlier rank error. Never clamp ranks or infer a cap.
+    if rejected:
+        condition = "active" if any(invalid.values()) else "all_inactive"
+        if not max_rank:
+            condition = "unranked"
+        elif type(previous_limit) is not int or previous_limit != max_rank:
+            condition = "unconfirmed_limit"
+        elif clean and all(invalid[k] <= active[k] for k in invalid):
+            return clean, len(rejected), max(rejected)
+        raise RankOutlier(max_rank, max(rejected), condition)
+    return clean, 0, None
 
 
 async def retry_wait(delay, deadline):
@@ -421,6 +435,19 @@ def _failure(item, attempt, start, status, delay, error=None):
                        elapsed_ms=round((time.monotonic()-start)*1000)))
 
 
+def guard_rank_isolation(items, results, failed):
+    # A widespread mismatch can mean a protocol change. Keep unaffected samples
+    # but do not promote the affected rows into an apparently complete baseline.
+    isolated = [item for item in items if results.get(item["slug"], {}).get("rank_excluded")]
+    if len(isolated) > MAX_ISOLATED_ITEMS:
+        for item in isolated:
+            slug = item["slug"]
+            failed.add(slug)
+            _trace.append(dict(stage="orders", reason="widespread_rank_conflict",
+                               slug=slug, item_id=item["id"], excluded=results[slug]["rank_excluded"]))
+        print(f"::warning::Widespread rank conflict: {len(isolated)} items; withholding affected samples")
+
+
 def diagnose(items, results, failed, previous_ids, renames, stopped):
     from collections import Counter
     import re
@@ -437,6 +464,7 @@ def diagnose(items, results, failed, previous_ids, renames, stopped):
         print("::warning::Prior Price streak unavailable; retaining current diagnostics")
     old = {new: prior for prior, new in renames.items()}
     affected = []
+    isolated = []
     recovered = []
     for item in items:
         slug = item["slug"]
@@ -448,6 +476,18 @@ def diagnose(items, results, failed, previous_ids, renames, stopped):
                 if not isinstance(prior_row, dict) or prior_row.get("error") is not True:
                     break
                 streak += 1
+        row = results.get(slug, {})
+        if row.get("rank_excluded") and slug not in failed:
+            consecutive = 1
+            if previous_ids.get(prior) == item["id"]:
+                for batch in previous[:2]:
+                    prior_row = batch["items"].get(prior)
+                    if not isinstance(prior_row, dict) or not prior_row.get("rank_excluded"):
+                        break
+                    consecutive += 1
+            isolated.append(dict(slug=slug, item_id=item["id"], excluded=row["rank_excluded"],
+                                 kept=row["total"], sell=row["count"], buy=row.get("buy_avg", {}).get("count", 0),
+                                 catalog_max=row["max_rank"], consecutive_at_least=consecutive))
         if slug in failed:
             affected.append(dict(slug=slug, item_id=item["id"], consecutive_at_least=streak+1,
                                  identity="same_id" if previous_ids.get(prior)==item["id"] else "unverified"))
@@ -460,6 +500,8 @@ def diagnose(items, results, failed, previous_ids, renames, stopped):
     missing = len(items)-len(results)
     reasons = Counter(e["reason"] for e in _trace)
     level = "recovered" if reasons or recovered else "complete"
+    if isolated:
+        level = "isolated"
     if failed:
         level = "minor" if len(failed)<=3 and len(failed)*1000<=len(items) else "major"
     if any(a["consecutive_at_least"]>=3 for a in affected):
@@ -471,12 +513,17 @@ def diagnose(items, results, failed, previous_ids, renames, stopped):
                   stage="orders", severity=level,
                   planned=len(items), successful=len(results)-len(failed), missing=missing,
                   errors=len(failed), budget_stop=stopped, history_ok=history_ok, recovered_items=len(recovered), recoveries=recovered,
-                  reasons=reasons, affected=affected, events=_trace)
+                  reasons=reasons, affected=affected, events=_trace, isolated=isolated)
     if os.getenv("PRICE_DIAGNOSTICS"):
         Path(os.environ["PRICE_DIAGNOSTICS"]).write_text(json.dumps(report), encoding="utf8")
         with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf8") as out:
             print(f"### Price · {level}\n成功 {report['successful']}/{len(items)} · 失败 {len(failed)} · 未采 {missing} · 跨批恢复 {len(recovered)}",file=out)
             print("失败尝试 " + json.dumps(reasons),file=out)
+            for row in isolated:
+                name = re.sub(r"[^A-Za-z0-9_-]", "_", row["slug"])[:100]
+                print(f"- {name} · 等级上限 {row['catalog_max']} · 剔除 {row['excluded']} · "
+                      f"保留 {row['kept']} · 活跃卖/买 {row['sell']}/{row['buy']} · "
+                      f"连续隔离至少 {row['consecutive_at_least']} 批", file=out)
             for row in sorted(affected,key=lambda x:-x["consecutive_at_least"])[:30]:
                 name = re.sub(r"[^A-Za-z0-9_-]", "_", row["slug"])[:100]
                 count = row["consecutive_at_least"]
@@ -494,7 +541,7 @@ def diagnose(items, results, failed, previous_ids, renames, stopped):
     return report
 
 
-async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
+async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline, previous_limit=None):
     """ERROR 可继续下一件，ERROR_STOP 表示请求失败且须停止，SKIPPED 表示尚未请求。
     每次请求发起前经 RateLimiter 限速(≤3 req/s);尝试前检查总截止时间(deadline)。"""
     slug = item['slug']
@@ -538,9 +585,15 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
                             if attempt < MAX_RETRIES - 1:
                                 continue
                         return slug, "ERROR"
-                    orders = order_rows(await r.json(content_type=None), item_id, max_rank)
+                    orders, excluded, highest = order_rows(
+                        await r.json(content_type=None), item_id, max_rank, previous_limit)
                     result = calc_avg(orders)
-                    result["total"] = len(orders)   # 全部订单数(含 offline/求购,市场活跃度代理指标)
+                    result["total"] = len(orders)  # Valid rows only, including offline and buy orders.
+                    if excluded:
+                        result["rank_excluded"] = excluded
+                        print(f"::warning::WM rank isolation item_id={quote(item_id, safe='')} "
+                              f"max_rank={max_rank} highest={highest} excluded={excluded} "
+                              f"kept={len(orders)} active_sell={result['count']}", flush=True)
                     # 求购均价(价差统计用,与卖单同口径但取 buy 单)
                     buy = calc_avg(orders, order_type="buy")
                     if buy.get("avg") is not None:
@@ -568,7 +621,8 @@ async def fetch_item(session, sem, limiter, item, max_rank, throttle, deadline):
     return slug, "ERROR"
 
 
-async def run_pass(session, sem, limiter, tasks, max_ranks, results, failed, round_no, throttle, t0):
+async def run_pass(session, sem, limiter, tasks, max_ranks, results, failed, round_no, throttle, t0,
+                   previous_limits=None):
     """执行一轮抓取;round_no=0 全量,round_no>=1 只处理 failed。
     总时间预算到期时中断剩余任务,返回已完成的(部分批次)。"""
     pending = tasks if round_no == 0 else [item for item in tasks if item['slug'] in failed]
@@ -587,7 +641,8 @@ async def run_pass(session, sem, limiter, tasks, max_ranks, results, failed, rou
             timed_out = True
             break
         slug, result = await fetch_item(
-            session, sem, limiter, item, max_ranks.get(item["slug"], 0), throttle, deadline
+            session, sem, limiter, item, max_ranks.get(item["slug"], 0), throttle, deadline,
+            (previous_limits or {}).get(item["id"])
         )
         if result in ("ERROR_STOP", "SKIPPED"):
             if result == "ERROR_STOP":
@@ -742,6 +797,8 @@ async def main():
     slugs = [it["slug"] for it in items]
     # maxRank>0 才是真正可分级物品(mod/arcane 等),用于 avg_zero/avg_max 拆分
     max_ranks = {it["slug"]: (it.get("maxRank") or 0) for it in items}
+    previous_limits = {uid: previous_items[slug].get("maxRank") for slug, uid in previous_ids.items()
+                       if slug in previous_items and not previous_items[slug].get("wm_deleted")}
     est = len(slugs) / MAX_RPS / 60
     print(f"共 {len(slugs)} 个物品,串行请求,限速 {MAX_RPS} req/s(wfm-docs 规则),"
           f"预估 {est:.1f} 分钟,预算 {RUN_TIME_BUDGET/60:.0f} 分钟", flush=True)
@@ -754,15 +811,16 @@ async def main():
 
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(
             limit=CONCURRENCY, limit_per_host=CONCURRENCY, ttl_dns_cache=300)) as session:
-        timed_out = await run_pass(session, sem, limiter, items, max_ranks, results, failed, 0, throttle, t0)
+        timed_out = await run_pass(session, sem, limiter, items, max_ranks, results, failed, 0, throttle, t0, previous_limits)
         if not timed_out:
             for rnd in range(1, RETRY_ROUNDS + 1):
                 if not failed:
                     break
-                timed_out = await run_pass(session, sem, limiter, items, max_ranks, results, failed, rnd, throttle, t0)
+                timed_out = await run_pass(session, sem, limiter, items, max_ranks, results, failed, rnd, throttle, t0, previous_limits)
                 if timed_out:
                     break
 
+    guard_rank_isolation(items, results, failed)
     # 补跑仍失败:保留为 avg:null(聚合侧跳过),保证结构完整
     for slug in failed:
         results[slug] = {"avg": None, "count": 0, "used": 0, "special": True, "error": True}

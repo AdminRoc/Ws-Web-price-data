@@ -64,13 +64,13 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
 
     now = 1800000000
 
-    async def orders(self, reply, budget=1000):
+    async def orders(self, reply, budget=1000, previous_limit=5):
         session = SimpleNamespace(get=lambda *a, **kw: reply)
         limiter = SimpleNamespace(wait=AsyncMock())
         throttle = SimpleNamespace(record=lambda _: None, jitter=lambda: 0)
         with patch.object(capture.time, "time", return_value=self.now), patch.object(capture.asyncio, "sleep", AsyncMock()):
             _, result = await capture.fetch_item(
-                session, asyncio.Semaphore(1), limiter, {"id": "fixture-id", "slug": "sample"}, 5, throttle, self.now + budget,
+                session, asyncio.Semaphore(1), limiter, {"id": "fixture-id", "slug": "sample"}, 5, throttle, self.now + budget, previous_limit,
             )
         return result
 
@@ -85,17 +85,18 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.orders(Reply({"data": [order]})))["avg_max"]["avg"], 20)
         self.assertEqual(await self.orders(Reply({"data": [{**order, "itemId": "other"}]})), "ERROR")
 
-    async def test_inactive_rank_outlier_only_counts_toward_total(self):
+    async def test_isolation_excludes_invalid_orders_from_every_metric(self):
         valid = {"type": "sell", "platinum": 20, "rank": 5, "user": {"status": "online"}}
         invalid = dict(valid, rank=7, platinum=1, user={"status": "offline"})
         rows = [valid, dict(valid, rank=0), dict(valid, type="buy")]
         expected = await self.orders(Reply({"data": rows}))
-        for row in (invalid, dict(invalid, type="buy"), dict(valid, rank=7, visible=False)):
+        for row in (invalid, dict(invalid, type="buy"), dict(valid, rank=7, visible=False),
+                    dict(valid, rank=7, platinum=1), dict(valid, type="buy", rank=7, platinum=999)):
             with patch("builtins.print") as warning:
                 result = await self.orders(Reply({"data": rows + [row]}))
             warning.assert_called_once()
-            self.assertEqual(result, dict(expected, total=4))
-        for row in (dict(valid, rank=7), dict(invalid, itemId="other"),
+            self.assertEqual(result, dict(expected, rank_excluded=1))
+        for row in (dict(invalid, itemId="other"),
                     dict(invalid, rank=-1), dict(invalid, rank=True), dict(invalid, platinum=0)):
             self.assertEqual(await self.orders(Reply({"data": rows + [row]})), "ERROR")
         self.assertEqual(await self.orders(Reply({"data": [invalid]})), "ERROR")
@@ -110,12 +111,76 @@ class CaptureResponseTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(capture, "MAX_RETRIES", 4):
             for kind in ("sell", "buy"):
                 before = len(capture._trace)
-                self.assertEqual(await self.orders(Reply({"data":[valid,dict(stale,type=kind)]})), "ERROR")
+                self.assertEqual(await self.orders(Reply({"data":[valid,dict(stale,type=kind)]}), previous_limit=6), "ERROR")
                 self.assertEqual(len(capture._trace), before + 1)
                 self.assertEqual(capture._trace[-1]["observed_rank"], 7)
         recovered = await self.orders(Reply({"data":[valid,dict(stale,user={"status":"offline"})]}))
-        self.assertEqual((recovered["total"], recovered["avg"], recovered["avg_max"]["avg"]), (2,20,20))
+        self.assertEqual((recovered["total"], recovered["avg"], recovered["avg_max"]["avg"]), (1,20,20))
         self.assertEqual(stale["rank"], 7)
+
+    async def test_confirmed_isolation_requires_clean_same_side_and_full_response(self):
+        good = dict(type="sell", platinum=25, rank=5, user={"status":"ingame"})
+        bad = dict(good, rank=7)
+        for rows in ([bad], [bad,good,dict(good,mod_rank=7)], [bad,dict(good,visible=False)], [bad,dict(good,rank=None)],
+                     [bad,dict(good,type="buy")], [bad,good,bad], [bad,good,dict(good,itemId="wrong")],
+                     [bad,good,dict(good,platinum=False)], [bad,dict(good,user={"status":"offline"})]):
+            with self.subTest(rows=rows):
+                self.assertEqual(await self.orders(Reply({"data":rows})), "ERROR")
+        self.assertEqual(await self.orders(Reply({"data":[bad,good]}), previous_limit=None), "ERROR")
+        with self.assertRaises(capture.RankOutlier):
+            capture.order_rows({"data":[bad,dict(good,rank=0)]}, "x", 0, 0)
+        capture._trace.clear()
+
+    async def test_queue_binds_limit_by_id_and_keeps_real_failures(self):
+        good = dict(type="sell", platinum=9, rank=5, user={"status":"online"})
+        item = dict(slug="renamed",id="stable")
+        items = [item,dict(slug="stable",id="new"),dict(slug="ok",id="other")]
+        replies = iter([Reply({"data":[good,dict(good,rank=7)]}) for _ in range(2)] + [Reply({"data":[]})])
+        results, failed = {}, set()
+        capture._trace.clear()
+        self.addCleanup(capture._trace.clear)
+        with patch.object(capture.asyncio, "sleep", AsyncMock()):
+            stopped = await capture.run_pass(
+                SimpleNamespace(get=lambda *a,**kw:next(replies)), asyncio.Semaphore(1),
+                SimpleNamespace(wait=AsyncMock()), items, {it["slug"]:5 for it in items},
+                results, failed, 0, capture.Throttle(3), capture.time.time(), {"stable":5})
+        self.assertFalse(stopped)
+        self.assertEqual(failed, {"stable"})
+        self.assertEqual(results["renamed"]["rank_excluded"], 1)
+        self.assertEqual(results["ok"]["total"], 0)
+        self.assertEqual(capture._trace[-1]["condition"], "unconfirmed_limit")
+
+    async def test_railjack_sample_and_sanitized_isolation_streak(self):
+        base = dict(type="sell", platinum=5, rank=0, user={"status":"online","name":"private-seller"})
+        valid = [base]*6 + [dict(base, rank=5, platinum=12)]*8 + [dict(base,user={"status":"offline"})]*156
+        rows = [dict(base,rank=7,platinum=1)] + valid
+        result = await self.orders(Reply({"data":rows}))
+        self.assertEqual(result, dict(await self.orders(Reply({"data":valid})), rank_excluded=1))
+        self.assertEqual((result["total"],result["count"],result["avg_zero"]["count"],
+                          result["avg_max"]["count"],result["avg_max"]["avg"]), (170,14,6,8,12))
+        capture._trace.clear()
+        with tempfile.TemporaryDirectory() as td, patch.object(capture,"SNAPSHOTS_DIR",td):
+            Path(td,"2027-01-01.json").write_text(json.dumps({"date":"2027-01-01","batches":[
+                {"time":"t","items":{"prior":result}}]*2}))
+            report = capture.diagnose([dict(id="stable",slug="sample")], {"sample":result}, set(),
+                                      {"prior":"stable"}, {"prior":"sample"}, False)
+            self.assertEqual(report["severity"],"isolated")
+            self.assertEqual(report["isolated"][0]["consecutive_at_least"],3)
+            self.assertNotIn("private-seller",json.dumps(report))
+            self.assertEqual(report["errors"],0)
+
+    def test_widespread_conflict_preserves_unaffected_rows(self):
+        items = [dict(id=str(i),slug=str(i)) for i in range(5)]
+        results = {str(i):dict(rank_excluded=1) for i in range(4)}
+        results["4"] = dict(avg=17)
+        failed = set()
+        capture._trace.clear()
+        self.addCleanup(capture._trace.clear)
+        capture.guard_rank_isolation(items[:3],results,failed)
+        self.assertFalse(failed)
+        capture.guard_rank_isolation(items,results,failed)
+        self.assertEqual(failed,{"0","1","2","3"})
+        self.assertEqual(results["4"],dict(avg=17))
 
     async def test_rank_diagnostics_explain_rejection_without_order_data(self):
         row = {"type": "sell", "platinum": 1, "rank": 7,

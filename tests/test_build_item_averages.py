@@ -93,6 +93,17 @@ class BuildItemAveragesTests(unittest.TestCase):
         self.assertEqual(result['source']['stale_item_count'], 1)
         self.assertEqual(json.loads(build_item_averages.OUTPUT.read_text(encoding='utf-8')), result)
 
+    def test_isolation_counts_do_not_enter_average_map(self):
+        ranked = row(8, max_rank=10, avg_zero=rank_metric(8), avg_max=rank_metric(None))
+        write_json(self.data / 'snapshots' / 'current.json', {
+            'data_revision': 'current-revision',
+            'batches': [dict(time='2026-11-06T12:00:00Z', planned_items=2, captured_items=2,
+                             error_items=0, items={'regular_item':row(3),
+                                                   'ranked_item':dict(ranked,rank_excluded=1)})]})
+        result = build_item_averages.build()
+        self.assertEqual(result['items']['ranked_item'], ranked)
+        self.assertEqual(result['source']['error_items'], 0)
+
     def test_incomplete_snapshot_preserves_existing_artifact(self):
         original = b'{"previous":"release"}\n'
         build_item_averages.OUTPUT.parent.mkdir(parents=True, exist_ok=True)
